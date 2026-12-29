@@ -1,0 +1,108 @@
+{
+  "schemaVersion": 2,
+  "id": "proxy",
+  "package": "@egregore/nexus-proxy",
+  "displayName": "Auth Manager Proxy",
+  "summary": "Transparent credential-swapping model proxy and passive usage telemetry",
+  "version": "0.3.0",
+  "tier": "standard",
+  "cliSubcommand": "proxy",
+  "commands": [
+    {
+      "name": "proxy",
+      "description": "Auth Manager Proxy internal daemon entrypoint (operator-only)",
+      "tier": "operator",
+      "subcommands": []
+    }
+  ],
+  "binary": "bin/nexus-proxy.mjs",
+  "stateDir": "proxy",
+  "requires": {
+    "minNexusVersion": "0.2.5"
+  },
+  "dependencies": [],
+  "storage": {
+    "prefix": "proxy_",
+    "volatile": false,
+    "tables": {
+      "proxy_schema_version": { "retention": "keep" },
+      "proxy_routes": { "retention": "keep" },
+      "proxy_grants": { "retention": "keep" },
+      "proxy_permits": { "retention": "14d", "timestampColumn": "issued_at_ms" }
+    },
+    "ownedFiles": [],
+    "exports": [
+      {
+        "name": "proxy_routes_v1",
+        "kind": "view",
+        "access": "read",
+        "schemaVersion": 1,
+        "shape": {
+          "columns": ["agent_id", "harness", "account_ref", "upstream_url", "mode", "updated_at"]
+        }
+      }
+    ],
+    "consumes": [
+      {
+        "plugin": "core",
+        "name": "core_shared_sessions_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": false
+      },
+      {
+        "plugin": "accounts",
+        "name": "accounts_references_v1",
+        "access": "read",
+        "minSchemaVersion": 1,
+        "optional": true
+      }
+    ]
+  },
+  "provides": [
+    {
+      "point": "session.credentials",
+      "rpc": "proxy.session_credentials",
+      "transport": "worker",
+      "order": 200,
+      "timeoutMs": 5000,
+      "failMode": "closed"
+    },
+    {
+      "point": "proxy.request",
+      "rpc": "proxy.route_request",
+      "transport": "worker",
+      "order": 200,
+      "timeoutMs": 5000,
+      "failMode": "closed"
+    },
+    {
+      "point": "lifecycle.transition",
+      "rpc": "proxy.lifecycle_transition",
+      "transport": "worker",
+      "order": 200,
+      "timeoutMs": 250,
+      "failMode": "open"
+    }
+  ],
+  "lifecycleStates": [
+    {
+      "name": "swapped_in_place",
+      "label": "Swapped in place",
+      "category": "proxy",
+      "description": "Agent account swapped in place on the next proxied model request with zero restart"
+    }
+  ],
+  "lifecycle": {
+    "onEnable": ["on-enable"],
+    "onUpgrade": ["on-upgrade"],
+    "onDisable": ["on-disable"],
+    "onRemove": ["on-remove"]
+  },
+  "capabilities": ["proxy.routing", "auth_manager.proxy"],
+  "files": {
+    "bin/nexus-proxy.mjs": "__REPLACE_WITH_64_HEX_SHA256__",
+    "src/plugin-db-client.mjs": "__REPLACE_WITH_64_HEX_SHA256__",
+    "src/plugin-worker.mjs": "__REPLACE_WITH_64_HEX_SHA256__"
+  }
+}

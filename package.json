@@ -1,0 +1,33 @@
+{
+  "name": "@egregore/nexus-proxy",
+  "version": "0.0.0-dev.1",
+  "description": "Standalone Nexus model-traffic proxy",
+  "type": "module",
+  "license": "Apache-2.0",
+  "private": true,
+  "engines": { "node": ">=24.0.0" },
+  "exports": {
+    "./protocol": { "types": "./src/protocol.d.mts", "default": "./src/protocol.mjs" },
+    "./control-auth": { "types": "./src/control-auth.d.mts", "default": "./src/control-auth.mjs" },
+    "./control-store": { "types": "./src/control-store.d.mts", "default": "./src/control-store.mjs" },
+    "./control-state": { "types": "./src/control-state.d.mts", "default": "./src/control-state.mjs" },
+    "./control-http": { "types": "./src/control-http.d.mts", "default": "./src/control-http.mjs" },
+    "./model-http": { "types": "./src/model-http.d.mts", "default": "./src/model-http.mjs" },
+    "./model-traffic-observer": { "types": "./src/model-traffic-observer.d.mts", "default": "./src/model-traffic-observer.mjs" },
+    "./process-config": { "types": "./src/process-config.d.mts", "default": "./src/process-config.mjs" },
+    "./proxy-process": { "types": "./src/proxy-process.d.mts", "default": "./src/proxy-process.mjs" },
+    "./extension-ports": { "types": "./src/extension-ports.d.mts", "default": "./src/extension-ports.mjs" },
+    "./quota-signals": { "types": "./src/quota-signals.d.mts", "default": "./src/quota-signals.mjs" },
+    "./secret-guard": { "types": "./src/secret-guard.d.mts", "default": "./src/secret-guard.mjs" },
+    "./model-hooks": { "types": "./src/model-hooks.d.mts", "default": "./src/model-hooks.mjs" },
+    "./egress-proxy": { "types": "./src/egress-proxy.d.mts", "default": "./src/egress-proxy.mjs" },
+    "./admission": { "types": "./src/admission.d.mts", "default": "./src/admission.mjs" },
+    "./codex-executor": { "types": "./src/codex-executor.d.mts", "default": "./src/codex-executor.mjs" },
+    "./opencode-executor": { "types": "./src/opencode-executor.d.mts", "default": "./src/opencode-executor.mjs" },
+    "./hermes-executor": { "types": "./src/hermes-executor.d.mts", "default": "./src/hermes-executor.mjs" },
+    "./pi-executor": { "types": "./src/pi-executor.d.mts", "default": "./src/pi-executor.mjs" }
+  },
+  "bin": { "nexus-proxy": "bin/nexus-proxy.mjs" },
+  "files": ["bin", "src", "schemas/control", "docs", "fixtures/control-vectors.json"],
+  "scripts": { "test": "node --test --test-concurrency=1 --test-timeout=10000 test/*.test.mjs" }
+}

@@ -1,0 +1,1596 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nexus.local/proxy/schemas/v1/protocol.json",
+  "title": "Nexus proxy plugin interface v1",
+  "$defs": {
+    "opaqueId": {
+      "type": "string",
+      "minLength": 32,
+      "maxLength": 32,
+      "pattern": "^[0-9a-f]{32}$(?![\\s\\S])"
+    },
+    "digest": {
+      "type": "string",
+      "minLength": 64,
+      "maxLength": 64,
+      "pattern": "^[0-9a-f]{64}$(?![\\s\\S])"
+    },
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$(?![\\s\\S])"
+    },
+    "safeInteger": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 9007199254740991
+    },
+    "positiveSafeInteger": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
+    "harness": {
+      "enum": [
+        "claude",
+        "codex",
+        "agy",
+        "opencode",
+        "hermes",
+        "pi"
+      ]
+    },
+    "protocol": {
+      "enum": [
+        "anthropic.messages",
+        "openai.responses",
+        "google.cloudcode",
+        "openai.chat"
+      ]
+    },
+    "controlOperation": {
+      "enum": [
+        "health",
+        "launch",
+        "renew",
+        "rebind",
+        "retire",
+        "witness.next",
+        "witness.ack",
+        "turn.boundary"
+      ]
+    },
+    "refusalCode": {
+      "enum": [
+        "proxy_protocol_invalid",
+        "proxy_auth_failed",
+        "proxy_control_expired",
+        "proxy_replay",
+        "proxy_capacity",
+        "proxy_grant_unknown",
+        "proxy_manifest_changed",
+        "proxy_instance_changed",
+        "proxy_epoch_stale",
+        "proxy_binding_conflict",
+        "proxy_route_unknown",
+        "proxy_route_retired",
+        "proxy_route_expired",
+        "proxy_route_unenforceable",
+        "proxy_witness_pending",
+        "proxy_unavailable"
+      ]
+    },
+    "protocols": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/protocol"
+      },
+      "minItems": 1,
+      "maxItems": 8,
+      "uniqueItems": true
+    },
+    "binding": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "agentId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "runtimeId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "launchGeneration": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "harness": {
+          "$ref": "#/$defs/harness"
+        },
+        "accountRef": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bindingId",
+        "agentId",
+        "sessionId",
+        "runtimeId",
+        "incarnation",
+        "launchGeneration",
+        "harness"
+      ],
+      "additionalProperties": false
+    },
+    "controlEndpoint": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "transport": {
+              "const": "http"
+            },
+            "host": {
+              "const": "127.0.0.1"
+            },
+            "port": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 65535
+            }
+          },
+          "required": [
+            "transport",
+            "host",
+            "port"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "transport": {
+              "const": "unix"
+            },
+            "path": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4096,
+              "pattern": "^/[^\\u0000-\\u001f\\u007f]*$(?![\\s\\S])"
+            }
+          },
+          "required": [
+            "transport",
+            "path"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "modelListener": {
+      "type": "object",
+      "properties": {
+        "scheme": {
+          "const": "http"
+        },
+        "host": {
+          "const": "127.0.0.1"
+        },
+        "port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535
+        }
+      },
+      "required": [
+        "scheme",
+        "host",
+        "port"
+      ],
+      "additionalProperties": false
+    },
+    "manifest": {
+      "type": "object",
+      "properties": {
+        "pluginInterface": {
+          "const": 1
+        },
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z][a-z0-9._-]{0,63}$(?![\\s\\S])"
+        },
+        "package": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 214,
+          "pattern": "^(?:@[a-z0-9][a-z0-9._-]{0,63}/)?[a-z0-9][a-z0-9._-]{0,127}$(?![\\s\\S])"
+        },
+        "version": {
+          "type": "string",
+          "minLength": 5,
+          "maxLength": 128,
+          "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*)(?:\\.(?:0|[1-9][0-9]*|[0-9]*[A-Za-z-][0-9A-Za-z-]*))*)?(?:\\+[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?$(?![\\s\\S])"
+        },
+        "controlEndpoint": {
+          "$ref": "#/$defs/controlEndpoint"
+        },
+        "modelListener": {
+          "$ref": "#/$defs/modelListener"
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "model.proxy",
+              "health"
+            ]
+          },
+          "minItems": 2,
+          "maxItems": 2,
+          "uniqueItems": true
+        },
+        "protocols": {
+          "$ref": "#/$defs/protocols"
+        }
+      },
+      "required": [
+        "pluginInterface",
+        "id",
+        "package",
+        "version",
+        "controlEndpoint",
+        "modelListener",
+        "capabilities",
+        "protocols"
+      ],
+      "additionalProperties": false
+    },
+    "proof": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "pluginInterface": {
+              "const": 1
+            },
+            "direction": {
+              "const": "core-to-plugin"
+            },
+            "grantId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "manifestDigest": {
+              "$ref": "#/$defs/digest"
+            },
+            "requestId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "issuedAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "expiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "nonce": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "instanceId": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/opaqueId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "coreEpoch": {
+              "$ref": "#/$defs/positiveSafeInteger"
+            },
+            "operation": {
+              "const": "health"
+            },
+            "status": {
+              "type": "null"
+            },
+            "requestDigest": {
+              "type": "null"
+            },
+            "mac": {
+              "$ref": "#/$defs/digest"
+            }
+          },
+          "required": [
+            "pluginInterface",
+            "direction",
+            "grantId",
+            "manifestDigest",
+            "requestId",
+            "issuedAtMs",
+            "expiresAtMs",
+            "nonce",
+            "instanceId",
+            "coreEpoch",
+            "operation",
+            "status",
+            "requestDigest",
+            "mac"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "pluginInterface": {
+              "const": 1
+            },
+            "direction": {
+              "const": "core-to-plugin"
+            },
+            "grantId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "manifestDigest": {
+              "$ref": "#/$defs/digest"
+            },
+            "requestId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "issuedAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "expiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "nonce": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "instanceId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "coreEpoch": {
+              "$ref": "#/$defs/positiveSafeInteger"
+            },
+            "operation": {
+              "enum": [
+                "launch",
+                "renew",
+                "rebind",
+                "retire",
+                "witness.next",
+                "witness.ack",
+                "turn.boundary"
+              ]
+            },
+            "status": {
+              "type": "null"
+            },
+            "requestDigest": {
+              "type": "null"
+            },
+            "mac": {
+              "$ref": "#/$defs/digest"
+            }
+          },
+          "required": [
+            "pluginInterface",
+            "direction",
+            "grantId",
+            "manifestDigest",
+            "requestId",
+            "issuedAtMs",
+            "expiresAtMs",
+            "nonce",
+            "instanceId",
+            "coreEpoch",
+            "operation",
+            "status",
+            "requestDigest",
+            "mac"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "pluginInterface": {
+              "const": 1
+            },
+            "direction": {
+              "const": "plugin-to-core"
+            },
+            "grantId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "manifestDigest": {
+              "$ref": "#/$defs/digest"
+            },
+            "requestId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "issuedAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "expiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "nonce": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "instanceId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "coreEpoch": {
+              "$ref": "#/$defs/positiveSafeInteger"
+            },
+            "operation": {
+              "$ref": "#/$defs/controlOperation"
+            },
+            "status": {
+              "type": "integer",
+              "minimum": 200,
+              "maximum": 599
+            },
+            "requestDigest": {
+              "$ref": "#/$defs/digest"
+            },
+            "mac": {
+              "$ref": "#/$defs/digest"
+            }
+          },
+          "required": [
+            "pluginInterface",
+            "direction",
+            "grantId",
+            "manifestDigest",
+            "requestId",
+            "issuedAtMs",
+            "expiresAtMs",
+            "nonce",
+            "instanceId",
+            "coreEpoch",
+            "operation",
+            "status",
+            "requestDigest",
+            "mac"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "descriptor": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "protocol": {
+              "const": "anthropic.messages"
+            },
+            "routeSuffix": {
+              "const": "claude"
+            }
+          },
+          "required": [
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "protocol": {
+              "const": "openai.responses"
+            },
+            "routeSuffix": {
+              "const": "codex/v1"
+            }
+          },
+          "required": [
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "protocol": {
+              "const": "google.cloudcode"
+            },
+            "routeSuffix": {
+              "const": "antigravity"
+            }
+          },
+          "required": [
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "protocol": {
+              "const": "openai.chat"
+            },
+            "routeSuffix": {
+              "const": "opencode/v1"
+            }
+          },
+          "required": [
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "protocol": {
+              "const": "openai.chat"
+            },
+            "routeSuffix": {
+              "const": "hermes"
+            }
+          },
+          "required": [
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "protocol": {
+              "const": "openai.chat"
+            },
+            "routeSuffix": {
+              "const": "pi"
+            }
+          },
+          "required": [
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "witness": {
+      "type": "object",
+      "properties": {
+        "witnessId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "nativeInstanceDigest": {
+          "$ref": "#/$defs/digest"
+        },
+        "requestId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "payloadDigest": {
+          "$ref": "#/$defs/digest"
+        },
+        "observedAtMs": {
+          "$ref": "#/$defs/safeInteger"
+        }
+      },
+      "required": [
+        "witnessId",
+        "bindingId",
+        "nativeInstanceDigest",
+        "requestId",
+        "payloadDigest",
+        "observedAtMs"
+      ],
+      "additionalProperties": false
+    },
+    "refusal": {
+      "type": "object",
+      "properties": {
+        "error": {
+          "type": "object",
+          "properties": {
+            "code": {
+              "$ref": "#/$defs/refusalCode"
+            }
+          },
+          "required": [
+            "code"
+          ],
+          "additionalProperties": false
+        }
+      },
+      "required": [
+        "error"
+      ],
+      "additionalProperties": false
+    },
+    "request.health": {
+      "type": "object",
+      "properties": {},
+      "required": [],
+      "additionalProperties": false
+    },
+    "response.health": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "pluginInterface": {
+              "const": 1
+            },
+            "instanceId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "protocols": {
+              "$ref": "#/$defs/protocols"
+            }
+          },
+          "required": [
+            "pluginInterface",
+            "instanceId",
+            "protocols"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/refusal"
+        }
+      ]
+    },
+    "request.launch": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "binding": {
+              "$ref": "#/$defs/binding.claude"
+            },
+            "routeToken": {
+              "$ref": "#/$defs/digest"
+            },
+            "ownershipRevision": {
+              "$ref": "#/$defs/positiveSafeInteger"
+            },
+            "leaseExpiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "nativeInstanceDigest": {
+              "type": "null"
+            },
+            "protocol": {
+              "const": "anthropic.messages"
+            },
+            "routeSuffix": {
+              "const": "claude"
+            },
+            "standingInstructions": {
+              "$ref": "#/$defs/standingInstructions"
+            }
+          },
+          "required": [
+            "binding",
+            "routeToken",
+            "ownershipRevision",
+            "leaseExpiresAtMs",
+            "nativeInstanceDigest",
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "binding": {
+              "$ref": "#/$defs/binding.codex"
+            },
+            "routeToken": {
+              "$ref": "#/$defs/digest"
+            },
+            "ownershipRevision": {
+              "$ref": "#/$defs/positiveSafeInteger"
+            },
+            "leaseExpiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "nativeInstanceDigest": {
+              "type": "null"
+            },
+            "protocol": {
+              "const": "openai.responses"
+            },
+            "routeSuffix": {
+              "const": "codex/v1"
+            },
+            "standingInstructions": {
+              "$ref": "#/$defs/standingInstructions"
+            }
+          },
+          "required": [
+            "binding",
+            "routeToken",
+            "ownershipRevision",
+            "leaseExpiresAtMs",
+            "nativeInstanceDigest",
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "binding": {
+              "$ref": "#/$defs/binding.agy"
+            },
+            "routeToken": {
+              "$ref": "#/$defs/digest"
+            },
+            "ownershipRevision": {
+              "$ref": "#/$defs/positiveSafeInteger"
+            },
+            "leaseExpiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "nativeInstanceDigest": {
+              "type": "null"
+            },
+            "protocol": {
+              "const": "google.cloudcode"
+            },
+            "routeSuffix": {
+              "const": "antigravity"
+            },
+            "standingInstructions": {
+              "$ref": "#/$defs/standingInstructions"
+            }
+          },
+          "required": [
+            "binding",
+            "routeToken",
+            "ownershipRevision",
+            "leaseExpiresAtMs",
+            "nativeInstanceDigest",
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "binding": {
+              "$ref": "#/$defs/binding.opencode"
+            },
+            "routeToken": {
+              "$ref": "#/$defs/digest"
+            },
+            "ownershipRevision": {
+              "$ref": "#/$defs/positiveSafeInteger"
+            },
+            "leaseExpiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "nativeInstanceDigest": {
+              "type": "null"
+            },
+            "protocol": {
+              "const": "openai.chat"
+            },
+            "routeSuffix": {
+              "const": "opencode/v1"
+            },
+            "standingInstructions": {
+              "$ref": "#/$defs/standingInstructions"
+            }
+          },
+          "required": [
+            "binding",
+            "routeToken",
+            "ownershipRevision",
+            "leaseExpiresAtMs",
+            "nativeInstanceDigest",
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "binding": {
+              "$ref": "#/$defs/binding.hermes"
+            },
+            "routeToken": {
+              "$ref": "#/$defs/digest"
+            },
+            "ownershipRevision": {
+              "$ref": "#/$defs/positiveSafeInteger"
+            },
+            "leaseExpiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "nativeInstanceDigest": {
+              "type": "null"
+            },
+            "protocol": {
+              "const": "openai.chat"
+            },
+            "routeSuffix": {
+              "const": "hermes"
+            },
+            "standingInstructions": {
+              "$ref": "#/$defs/standingInstructions"
+            }
+          },
+          "required": [
+            "binding",
+            "routeToken",
+            "ownershipRevision",
+            "leaseExpiresAtMs",
+            "nativeInstanceDigest",
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "type": "object",
+          "properties": {
+            "binding": {
+              "$ref": "#/$defs/binding.pi"
+            },
+            "routeToken": {
+              "$ref": "#/$defs/digest"
+            },
+            "ownershipRevision": {
+              "$ref": "#/$defs/positiveSafeInteger"
+            },
+            "leaseExpiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "nativeInstanceDigest": {
+              "type": "null"
+            },
+            "protocol": {
+              "const": "openai.chat"
+            },
+            "routeSuffix": {
+              "const": "pi"
+            },
+            "standingInstructions": {
+              "$ref": "#/$defs/standingInstructions"
+            }
+          },
+          "required": [
+            "binding",
+            "routeToken",
+            "ownershipRevision",
+            "leaseExpiresAtMs",
+            "nativeInstanceDigest",
+            "protocol",
+            "routeSuffix"
+          ],
+          "additionalProperties": false
+        }
+      ]
+    },
+    "response.launch": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bindingId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "instanceId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "descriptor": {
+              "$ref": "#/$defs/descriptor"
+            },
+            "leaseExpiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            }
+          },
+          "required": [
+            "bindingId",
+            "instanceId",
+            "descriptor",
+            "leaseExpiresAtMs"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/refusal"
+        }
+      ]
+    },
+    "request.renew": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "ownershipRevision": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "nativeInstanceDigest": {
+          "$ref": "#/$defs/digest"
+        },
+        "leaseExpiresAtMs": {
+          "$ref": "#/$defs/safeInteger"
+        }
+      },
+      "required": [
+        "bindingId",
+        "ownershipRevision",
+        "nativeInstanceDigest",
+        "leaseExpiresAtMs"
+      ],
+      "additionalProperties": false
+    },
+    "response.renew": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bindingId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "leaseExpiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            }
+          },
+          "required": [
+            "bindingId",
+            "leaseExpiresAtMs"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/refusal"
+        }
+      ]
+    },
+    "request.rebind": {
+      "type": "object",
+      "properties": {
+        "binding": {
+          "$ref": "#/$defs/binding"
+        },
+        "routeToken": {
+          "$ref": "#/$defs/digest"
+        },
+        "nativeInstanceDigest": {
+          "$ref": "#/$defs/digest"
+        },
+        "priorCoreEpoch": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "ownershipRevision": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "leaseExpiresAtMs": {
+          "$ref": "#/$defs/safeInteger"
+        },
+        "firstRequestWitnessId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/opaqueId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "standingInstructions": {
+          "$ref": "#/$defs/standingInstructions"
+        }
+      },
+      "required": [
+        "binding",
+        "routeToken",
+        "nativeInstanceDigest",
+        "priorCoreEpoch",
+        "ownershipRevision",
+        "leaseExpiresAtMs",
+        "firstRequestWitnessId"
+      ],
+      "additionalProperties": false
+    },
+    "response.rebind": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bindingId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "leaseExpiresAtMs": {
+              "$ref": "#/$defs/safeInteger"
+            },
+            "firstRequestWitnessId": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/opaqueId"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "bindingId",
+            "leaseExpiresAtMs",
+            "firstRequestWitnessId"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/refusal"
+        }
+      ]
+    },
+    "request.retire": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "ownershipRevision": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "reason": {
+          "enum": [
+            "exit",
+            "crash",
+            "replaced",
+            "stopped",
+            "grant_removed"
+          ]
+        }
+      },
+      "required": [
+        "bindingId",
+        "ownershipRevision",
+        "reason"
+      ],
+      "additionalProperties": false
+    },
+    "response.retire": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bindingId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "retired": {
+              "const": true
+            }
+          },
+          "required": [
+            "bindingId",
+            "retired"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/refusal"
+        }
+      ]
+    },
+    "request.witness.next": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "afterWitnessId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/opaqueId"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "waitMs": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 5000
+        }
+      },
+      "required": [
+        "bindingId",
+        "afterWitnessId",
+        "waitMs"
+      ],
+      "additionalProperties": false
+    },
+    "response.witness.next": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bindingId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "witness": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/witness"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "bindingId",
+            "witness"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/refusal"
+        }
+      ]
+    },
+    "request.witness.ack": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "witnessId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "ownershipRevision": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        }
+      },
+      "required": [
+        "bindingId",
+        "witnessId",
+        "ownershipRevision"
+      ],
+      "additionalProperties": false
+    },
+    "response.witness.ack": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "bindingId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "witnessId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "acknowledged": {
+              "const": true
+            }
+          },
+          "required": [
+            "bindingId",
+            "witnessId",
+            "acknowledged"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/refusal"
+        }
+      ]
+    },
+    "request.turn.boundary": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "ownershipRevision": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "boundaryId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "phase": {
+          "enum": [
+            "started",
+            "completed",
+            "interrupted"
+          ]
+        },
+        "nativeTurnId": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bindingId",
+        "ownershipRevision",
+        "boundaryId",
+        "phase",
+        "nativeTurnId"
+      ],
+      "additionalProperties": false
+    },
+    "response.turn.boundary": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "boundaryId": {
+              "$ref": "#/$defs/opaqueId"
+            },
+            "accepted": {
+              "const": true
+            }
+          },
+          "required": [
+            "boundaryId",
+            "accepted"
+          ],
+          "additionalProperties": false
+        },
+        {
+          "$ref": "#/$defs/refusal"
+        }
+      ]
+    },
+    "binding.claude": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "agentId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "runtimeId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "launchGeneration": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "harness": {
+          "const": "claude"
+        },
+        "accountRef": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bindingId",
+        "agentId",
+        "sessionId",
+        "runtimeId",
+        "incarnation",
+        "launchGeneration",
+        "harness"
+      ],
+      "additionalProperties": false
+    },
+    "binding.codex": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "agentId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "runtimeId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "launchGeneration": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "harness": {
+          "const": "codex"
+        },
+        "accountRef": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bindingId",
+        "agentId",
+        "sessionId",
+        "runtimeId",
+        "incarnation",
+        "launchGeneration",
+        "harness"
+      ],
+      "additionalProperties": false
+    },
+    "binding.agy": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "agentId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "runtimeId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "launchGeneration": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "harness": {
+          "const": "agy"
+        },
+        "accountRef": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bindingId",
+        "agentId",
+        "sessionId",
+        "runtimeId",
+        "incarnation",
+        "launchGeneration",
+        "harness"
+      ],
+      "additionalProperties": false
+    },
+    "binding.opencode": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "agentId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "runtimeId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "launchGeneration": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "harness": {
+          "const": "opencode"
+        },
+        "accountRef": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bindingId",
+        "agentId",
+        "sessionId",
+        "runtimeId",
+        "incarnation",
+        "launchGeneration",
+        "harness"
+      ],
+      "additionalProperties": false
+    },
+    "binding.hermes": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "agentId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "runtimeId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "launchGeneration": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "harness": {
+          "const": "hermes"
+        },
+        "accountRef": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bindingId",
+        "agentId",
+        "sessionId",
+        "runtimeId",
+        "incarnation",
+        "launchGeneration",
+        "harness"
+      ],
+      "additionalProperties": false
+    },
+    "binding.pi": {
+      "type": "object",
+      "properties": {
+        "bindingId": {
+          "$ref": "#/$defs/opaqueId"
+        },
+        "agentId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "sessionId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "runtimeId": {
+          "$ref": "#/$defs/identifier"
+        },
+        "incarnation": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "launchGeneration": {
+          "$ref": "#/$defs/positiveSafeInteger"
+        },
+        "harness": {
+          "const": "pi"
+        },
+        "accountRef": {
+          "oneOf": [
+            {
+              "$ref": "#/$defs/identifier"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "bindingId",
+        "agentId",
+        "sessionId",
+        "runtimeId",
+        "incarnation",
+        "launchGeneration",
+        "harness"
+      ],
+      "additionalProperties": false
+    },
+    "standingInstructions": {
+      "type": "object",
+      "properties": {
+        "text": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 65536
+        },
+        "sha256": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[0-9a-fA-F]{1,64}$(?![\\s\\S])"
+        },
+        "roleId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "projectId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "versionTag": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 160
+        }
+      },
+      "required": [
+        "text"
+      ],
+      "additionalProperties": false
+    }
+  },
+  "oneOf": [
+    {
+      "$ref": "#/$defs/manifest"
+    },
+    {
+      "$ref": "#/$defs/proof"
+    }
+  ]
+}
