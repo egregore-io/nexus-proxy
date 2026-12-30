@@ -106,7 +106,7 @@ fn verify_local_caller() -> Result<(), String> {
             .block_on(daemon::call(
                 &endpoint,
                 format!("proxy-chk-{}", std::process::id()),
-                daemon::operator(),
+                Value::Null,
                 "whoami",
                 Value::Null,
                 limit,
@@ -115,7 +115,12 @@ fn verify_local_caller() -> Result<(), String> {
         let has_agent_id = whoami.get("agentId").or_else(|| whoami.get("agent_id")).is_some_and(|v| !v.is_null());
         let session_id = whoami.get("sessionId").and_then(Value::as_str).unwrap_or("");
         let tier = whoami.get("tier").and_then(Value::as_str).unwrap_or("");
-        if has_agent_id || session_id != "local-operator" || tier != "admin" {
+        // A supervised child is a service, even when no storage token is needed.
+        let supervised = session_id == "plugin:proxy" && tier == "system"
+            && whoami.get("name").and_then(Value::as_str) == Some("plugin proxy")
+            && whoami.get("role").and_then(Value::as_str) == Some("system");
+        let operator = session_id == "local-operator" && tier == "admin";
+        if has_agent_id || !(supervised || operator) {
             return Err("caller does not hold local operator authority".into());
         }
         Ok(())

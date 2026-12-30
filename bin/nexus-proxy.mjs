@@ -126,16 +126,7 @@ async function verifyLocalCaller() {
         version: PROTOCOL_VERSION,
         token: ep.token,
         requestId,
-        caller: {
-          name: "nexus-proxy",
-          project: "default",
-          sessionId: "local-operator",
-          runtimeId: "local-operator",
-          kind: "human",
-          locality: "local",
-          access: "local-operator",
-          tier: "admin",
-        },
+        caller: null,
         call: { mode: "query", method: "whoami", params: null },
       };
   let resp;
@@ -154,7 +145,10 @@ async function verifyLocalCaller() {
   } else {
     const result = resp?.result;
     const hasAgentId = result && (result.agentId !== undefined && result.agentId !== null || result.agent_id !== undefined && result.agent_id !== null);
-    if (!result || hasAgentId || result.sessionId !== "local-operator" || result.tier !== "admin") {
+    const supervised = result?.sessionId === "plugin:proxy" && result.tier === "system"
+      && result.name === "plugin proxy" && result.role === "system";
+    const operator = result?.sessionId === "local-operator" && result.tier === "admin";
+    if (!result || hasAgentId || !(supervised || operator)) {
       failOperatorOnly("caller does not hold local operator authority");
     }
   }

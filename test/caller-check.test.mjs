@@ -108,3 +108,19 @@ test("proxy entrypoints allow daemon-verified local operator and ignore unrelate
     assert.equal(res.status, 0, res.stderr);
   }
 });
+
+test("only the daemon's exact proxy service identity can run a supervised hook", async (t) => {
+  const result = { sessionId: "plugin:proxy", name: "plugin proxy", role: "system", tier: "system" };
+  const mock = await startMockDaemon(t, req => {
+    assert.equal(req.caller, null);
+    return { version: 1, requestId: req.requestId, result };
+  });
+  const run = () => runAsync(["on-disable"], cleanEnv(mock.nexusHome));
+  const service = await run();
+  assert.equal(service.status, 0, service.stderr);
+  result.sessionId = "plugin:accounts";
+  assert.notEqual((await run()).status, 0);
+  result.sessionId = "plugin:proxy";
+  result.agentId = "a_other";
+  assert.notEqual((await run()).status, 0);
+});
