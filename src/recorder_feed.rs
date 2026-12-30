@@ -465,7 +465,8 @@ fn scan_segment(id: u64, path: &Path) -> io::Result<Option<SegmentMeta>> {
     }))
 }
 
-#[allow(clippy::type_complexity)]
+type SegmentRecords = (Vec<(u64, Vec<u8>)>, u64);
+
 fn read_segment_records_after(
     path: &Path,
     after_seq: u64,
