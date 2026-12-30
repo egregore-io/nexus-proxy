@@ -47,11 +47,13 @@ impl fmt::Display for CallError {
 impl std::error::Error for CallError {}
 
 impl CallError {
+    #[allow(dead_code)]
     pub fn is_timeout(self) -> bool {
         matches!(self, Self::TimedOut | Self::TimedOutBehind)
     }
 
     /// Nobody is there, as during a new start of Nexus. An error is an answer.
+    #[allow(dead_code)]
     pub fn is_silence(self) -> bool {
         matches!(self, Self::TimedOut | Self::Unreachable(_))
     }

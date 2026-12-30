@@ -377,7 +377,7 @@ impl Drop for Permit {
 }
 
 impl ControlState {
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn new(
         store: ControlStore,
         instance_id: &str,

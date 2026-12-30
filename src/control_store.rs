@@ -4,7 +4,9 @@
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::{Value, json};
-use std::fs::{self, File, Metadata};
+#[cfg(test)]
+use std::fs;
+use std::fs::{File, Metadata};
 use std::path::{Path, PathBuf};
 
 use crate::config::Upstream;

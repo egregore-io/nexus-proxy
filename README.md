@@ -42,9 +42,13 @@ npm test
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
+npm run stage:native
 ```
 
-The release binary is written to `target/release/nexus-proxy`.
+The release binary is written to `target/release/nexus-proxy` and staged to
+`bin/nexus-proxy` alongside the retained `bin/nexus-proxy.mjs` rollback entry
+before running `npm pack`. Pass `--out-manifest <path>` to render
+`nexus-plugin.json` with platform-correct `binary` and SHA-256 `files` digests.
 HTTPS integration fixtures additionally use `/usr/bin/openssl` when present.
 
 ### Windows (PowerShell)
@@ -57,9 +61,12 @@ npm test
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 cargo build --release --locked
+npm run stage:native
 ```
 
-The release executable is written to `target\release\nexus-proxy.exe`.
+The release executable is written to `target\release\nexus-proxy.exe` and staged
+to `bin\nexus-proxy.exe` alongside the retained `bin\nexus-proxy.mjs` rollback
+entry before running `npm pack`.
 
 ## License
 
