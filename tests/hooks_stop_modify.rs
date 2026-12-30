@@ -187,6 +187,7 @@ mod hooks_e2e {
         format!("{ts}.{mac_hex}")
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn control_call(
         port: u16,
         key: &[u8; 32],
