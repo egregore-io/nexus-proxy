@@ -953,8 +953,13 @@ mod recorder_feed_e2e {
         upstream_task.await.unwrap();
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        // Verify early 50% warning and gap log were emitted.
-        let logs = harness.stderr_lines.lock().await.join("\n");
+        // Verify early 50% warning and gap log were emitted (stderr or NEXUS_HOME/logs/spool-proxy.jsonl).
+        let mut logs = harness.stderr_lines.lock().await.join("\n");
+        let log_file = temp.0.join("auth-home/logs/spool-proxy.jsonl");
+        if let Ok(file_logs) = fs::read_to_string(&log_file) {
+            logs.push('\n');
+            logs.push_str(&file_logs);
+        }
         assert!(
             logs.contains("proxy.recorder_spool.warn_half_ceiling"),
             "expected early 50% ceiling warning in logs, got:\n{logs}"
