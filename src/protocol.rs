@@ -423,10 +423,18 @@ pub fn validate_response(operation: &str, value: &Value) -> Outcome<()> {
     let Some(map) = obj(value) else { return Err(PROTOCOL_INVALID) };
     let ok = match operation {
         "health" => {
-            exact_keys(map, &["pluginInterface", "instanceId", "protocols"], &[])
+            let capabilities_ok = map.get("capabilities").is_none_or(|caps| {
+                obj(caps).is_some_and(|cm| {
+                    exact_keys(cm, &["rawStream", "bodyHooks"], &[])
+                        && cm["rawStream"].is_boolean()
+                        && cm["bodyHooks"].is_boolean()
+                })
+            });
+            exact_keys(map, &["pluginInterface", "instanceId", "protocols"], &["capabilities"])
                 && map["pluginInterface"] == 1
                 && is_str_matching(&map["instanceId"], is_opaque_id)
                 && is_protocols(&map["protocols"])
+                && capabilities_ok
         }
         "launch" => {
             exact_keys(map, &["bindingId", "instanceId", "descriptor", "leaseExpiresAtMs"], &[])

@@ -290,7 +290,14 @@ pub async fn run(configuration: Configuration) -> Outcome<()> {
         &configuration.manifest_digest,
         &instance_id,
     )?;
-    let state = ControlState::new(store, &instance_id, &configuration.protocols, configuration.upstreams.clone());
+    let state = ControlState::with_capabilities(
+        store,
+        &instance_id,
+        &configuration.protocols,
+        configuration.upstreams.clone(),
+        true,
+        configuration.daemon_endpoint.is_some(),
+    );
     let events = match &configuration.daemon_endpoint {
         Some(endpoint) => Events::start(endpoint.clone(), &configuration.state_directory),
         None => Events::default(),

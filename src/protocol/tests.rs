@@ -276,3 +276,32 @@ fn unknown_operations_and_wrong_types_are_refused_with_the_same_word() {
     let refusal = validate_request("launch", &with(&request("launch"), json!({"routeToken": secret}))).unwrap_err();
     assert_eq!((refusal.to_string().as_str(), format!("{refusal:?}").contains(secret)), ("proxy_protocol_invalid", false));
 }
+
+#[test]
+fn health_response_validates_optional_capabilities() {
+    assert_eq!(validate_response("health", &response("health")), GOOD);
+    assert_eq!(
+        validate_response(
+            "health",
+            &with(&response("health"), json!({"capabilities": {"rawStream": true, "bodyHooks": false}})),
+        ),
+        GOOD
+    );
+    assert_eq!(
+        validate_response(
+            "health",
+            &with(&response("health"), json!({"capabilities": {"rawStream": true, "bodyHooks": true}})),
+        ),
+        GOOD
+    );
+    for bad_caps in [
+        json!({"rawStream": true}),
+        json!({"rawStream": true, "bodyHooks": "yes"}),
+        json!({"rawStream": true, "bodyHooks": true, "extra": true}),
+    ] {
+        assert_eq!(
+            validate_response("health", &with(&response("health"), json!({"capabilities": bad_caps}))),
+            BAD
+        );
+    }
+}
