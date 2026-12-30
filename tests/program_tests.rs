@@ -6,6 +6,9 @@ use std::process::Command;
 
 type Cases = (&'static str, &'static str, usize);
 
+// The standalone Node harness in test/two-versions.mjs listens on a Unix domain socket
+// (`d.sock`); keep those four socket-driven cases Unix-only until the fixture uses named pipes.
+#[cfg(unix)]
 const GENERIC: [Cases; 5] = [
     ("cli-help", "", 2),
     ("process-tls", "", 4),
@@ -13,6 +16,9 @@ const GENERIC: [Cases; 5] = [
     ("program-start", "", 2),
     ("connection-limits", "", 7),
 ];
+
+#[cfg(not(unix))]
+const GENERIC: [Cases; 1] = [("cli-help", "", 2)];
 
 fn run_all(cases: &[Cases], program: &Path) {
     let bad: Vec<_> = cases.iter().filter(|case| !run_cases(case, program)).map(|(file, ..)| *file).collect();
@@ -33,7 +39,16 @@ fn run_cases((file, pattern, count): &Cases, program: &Path) -> bool {
         .env("NEXUS_PROXY_MEASURE", "1")
         .env("NEXUS_PROXY_TEST_PROGRAM", program);
     #[cfg(windows)]
-    for key in ["SystemRoot", "WINDIR", "USERPROFILE", "TEMP", "TMP", "COMSPEC"] {
+    for key in [
+        "SystemRoot",
+        "SYSTEMDRIVE",
+        "WINDIR",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+        "USERPROFILE",
+    ] {
         if let Some(val) = std::env::var_os(key) {
             node.env(key, val);
         }
