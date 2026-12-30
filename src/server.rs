@@ -21,6 +21,7 @@ use crate::control_store::ControlStore;
 use crate::daemon::events::Events;
 use crate::hooks::Hooks;
 use crate::model::{MAX_HEADERS, ModelService};
+use crate::recorder_feed::{RecorderFeed, RecorderFeedRuntime};
 use crate::refusal::{Outcome, UNAVAILABLE};
 use crate::single_length::SingleLength;
 use crate::stream::RawStream;
@@ -297,7 +298,22 @@ pub async fn run(configuration: Configuration) -> Outcome<()> {
     };
     let hooks = Hooks::new(configuration.daemon_endpoint.clone());
     let raw_stream = RawStream::with_instance(instance_id.clone());
-    let model = ModelService::with_hooks(state.clone(), events.clone(), raw_stream.clone(), hooks)?;
+    let (recorder_feed, recorder_runtime) = match configuration.recorder_feed {
+        Some(cfg) => RecorderFeed::start(
+            &configuration.state_directory,
+            cfg,
+            instance_id.clone(),
+            raw_stream.clone(),
+        )?,
+        None => (RecorderFeed::disabled(), RecorderFeedRuntime::disabled()),
+    };
+    let model = ModelService::with_hooks_and_recorder(
+        state.clone(),
+        events.clone(),
+        raw_stream.clone(),
+        hooks,
+        recorder_feed,
+    )?;
     let identity = Identity {
         grant_id: configuration.grant_id,
         manifest_digest: configuration.manifest_digest,
@@ -370,6 +386,7 @@ pub async fn run(configuration: Configuration) -> Outcome<()> {
     stop.send_replace(true);
     // Whoever has not finished by then is cut off with the process.
     let _ = tokio::time::timeout(STOP_TIMEOUT, ended.recv()).await;
+    recorder_runtime.close(EVENT_TIMEOUT).await;
     events.close(EVENT_TIMEOUT).await;
     if model_bind_failed {
         return Err(UNAVAILABLE);

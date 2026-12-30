@@ -32,6 +32,7 @@ use crate::daemon::events::Events;
 use crate::hooks::{HookDecision, Hooks, Question, ResponseAction, ResponseDecision, ResponseHeadQuestion};
 use crate::log;
 use crate::protocol::is_digest;
+use crate::recorder_feed::{RecordRequestHead, RecorderExchange, RecorderFeed};
 use crate::refusal::*;
 use crate::stream::{ExchangeStream, RawStream, StartHead};
 use relay::{InspectedBody, Relayed, ResponseContext, Sent};
@@ -155,36 +156,64 @@ pub struct ModelService {
     events: Events,
     stream: RawStream,
     hooks: Hooks,
+    recorder: RecorderFeed,
     client: UpstreamClient,
 }
 
-/// Maximum bytes per `request_piece` emitted to `RawStream` so multi-megabyte
-/// buffered bodies never saturate the ring in a single frame.
+/// Maximum bytes per `request_piece` emitted to `RawStream` and `RecorderFeed`
+/// so multi-megabyte buffered bodies never exceed `MAX_WIRE_FRAME_BYTES` or blow
+/// the 16 MiB `RawStream` ring in a single frame.
 const PIECE_CHUNK_BYTES: usize = 256 * 1024;
 
-fn emit_chunked_request_pieces(exchange: &ExchangeStream, bytes: &[u8]) {
+fn emit_chunked_request_pieces(
+    exchange: &ExchangeStream,
+    recorder: &RecorderExchange,
+    attempt: u32,
+    bytes: &[u8],
+) {
     for chunk in bytes.chunks(PIECE_CHUNK_BYTES) {
         exchange.emit_request_piece(chunk);
+        recorder.record_request_piece(attempt, chunk);
+    }
+}
+
+fn record_chunked_request_pieces(recorder: &RecorderExchange, attempt: u32, bytes: &[u8]) {
+    for chunk in bytes.chunks(PIECE_CHUNK_BYTES) {
+        recorder.record_request_piece(attempt, chunk);
     }
 }
 
 /// Ensures every emitted `start` gets a matching `end` if forwarding stops early.
 struct ExchangeGuard {
     exchange: Option<ExchangeStream>,
+    recorder: Option<RecorderExchange>,
+    attempt: u32,
     started: bool,
 }
 
 impl ExchangeGuard {
-    fn new(exchange: ExchangeStream) -> Self {
-        Self { exchange: Some(exchange), started: false }
+    fn new(exchange: ExchangeStream, recorder: RecorderExchange) -> Self {
+        Self {
+            exchange: Some(exchange),
+            recorder: Some(recorder),
+            attempt: 0,
+            started: false,
+        }
     }
 
     fn mark_started(&mut self) {
         self.started = true;
     }
 
-    fn take(&mut self) -> ExchangeStream {
-        self.exchange.take().expect("exchange guard taken once")
+    fn set_attempt(&mut self, attempt: u32) {
+        self.attempt = attempt;
+    }
+
+    fn take(&mut self) -> (ExchangeStream, RecorderExchange) {
+        (
+            self.exchange.take().expect("exchange guard taken once"),
+            self.recorder.take().expect("recorder guard taken once"),
+        )
     }
 }
 
@@ -195,6 +224,9 @@ impl Drop for ExchangeGuard {
         }
         if let Some(exchange) = &self.exchange {
             exchange.finish(false, None, Some("cancelled"));
+        }
+        if let Some(recorder) = &self.recorder {
+            recorder.finish(self.attempt, false, None, Some("cancelled"));
         }
     }
 }
@@ -366,15 +398,29 @@ struct SendContext<'a> {
     permit: &'a Permit,
     exchange_stop: &'a mut tokio::sync::watch::Receiver<Option<String>>,
     exchange: &'a ExchangeStream,
+    recorder: &'a RecorderExchange,
+    attempt: u32,
     binding: &'a serde_json::Value,
     log_id: &'a str,
 }
 
 impl ModelService {
-    pub fn with_hooks(state: ControlState, events: Events, stream: RawStream, hooks: Hooks) -> Outcome<Arc<Self>> {
-        Self::with_roots(state, events, stream, hooks, trusted_roots())
+    pub fn with_hooks_and_recorder(
+        state: ControlState,
+        events: Events,
+        stream: RawStream,
+        hooks: Hooks,
+        recorder: RecorderFeed,
+    ) -> Outcome<Arc<Self>> {
+        Self::with_roots_and_recorder(state, events, stream, hooks, recorder, trusted_roots())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn with_hooks(state: ControlState, events: Events, stream: RawStream, hooks: Hooks) -> Outcome<Arc<Self>> {
+        Self::with_hooks_and_recorder(state, events, stream, hooks, RecorderFeed::disabled())
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn with_roots(
         state: ControlState,
         events: Events,
@@ -382,8 +428,19 @@ impl ModelService {
         hooks: Hooks,
         roots: RootCertStore,
     ) -> Outcome<Arc<Self>> {
+        Self::with_roots_and_recorder(state, events, stream, hooks, RecorderFeed::disabled(), roots)
+    }
+
+    pub fn with_roots_and_recorder(
+        state: ControlState,
+        events: Events,
+        stream: RawStream,
+        hooks: Hooks,
+        recorder: RecorderFeed,
+        roots: RootCertStore,
+    ) -> Outcome<Arc<Self>> {
         let client = build_client(roots)?;
-        Ok(Arc::new(Self { state, events, stream, hooks, client }))
+        Ok(Arc::new(Self { state, events, stream, hooks, recorder, client }))
     }
 
     pub async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<AnyBody> {
@@ -411,11 +468,13 @@ impl ModelService {
             answer = self.client.request(upstream_request) => answer.map_err(|error| {
                 if caller_left(&error) {
                     ctx.exchange.finish(false, None, Some("caller_left"));
+                    ctx.recorder.finish(ctx.attempt, false, None, Some("caller_left"));
                     return UNAVAILABLE.into();
                 }
                 let timed_out = is_timeout(&error);
                 let kind = if timed_out { "timeout" } else { "network" };
                 ctx.exchange.finish(false, None, Some(kind));
+                ctx.recorder.finish(ctx.attempt, false, None, Some(kind));
                 self.events.emit(json!({
                     "kind": "proxy_error", "lane": "delivery",
                     "agentId": ctx.binding["agentId"], "sessionId": ctx.binding["sessionId"],
@@ -425,11 +484,13 @@ impl ModelService {
             }),
             () = ctx.permit.stopped() => {
                 ctx.exchange.finish(false, None, Some("route_stopped"));
+                ctx.recorder.finish(ctx.attempt, false, None, Some("route_stopped"));
                 Err(UNAVAILABLE.into())
             }
             stopped = ctx.exchange_stop.wait_for(Option::is_some) => {
                 let reason = stopped.ok().and_then(|v| v.clone()).unwrap_or_else(|| "stopped_by_hook".into());
                 ctx.exchange.finish(false, None, Some(&reason));
+                ctx.recorder.finish(ctx.attempt, false, None, Some(&reason));
                 Err(UNAVAILABLE.into())
             }
         }
@@ -455,15 +516,20 @@ impl ModelService {
             }));
         })?;
 
+        let binding = permit.binding().clone();
         let exchange_id = random_id();
         let (mut exchange_stop, exchange_slot) = self.state.active_exchanges().register(&exchange_id);
         let exchange = self.stream.begin_exchange(exchange_id.clone(), permit.binding_id().to_owned());
+        let recorder = self.recorder.begin_exchange(
+            exchange_id.clone(),
+            permit.binding_id().to_owned(),
+            binding.clone(),
+        );
         let stream_path = if permit.downstream_path().is_empty() { "/" } else { permit.downstream_path() };
         let scrubbed_headers = self.stream.scrub_headers(&head.headers);
         let scrubbed_query = self.stream.scrub_query(&target.query);
-        let mut exchange_guard = ExchangeGuard::new(exchange.clone());
+        let mut exchange_guard = ExchangeGuard::new(exchange.clone(), recorder.clone());
 
-        let binding = permit.binding().clone();
         let base_upstream_url = format!("{}{}", permit.upstream().origin, permit.upstream().base_path);
         let original_content_encoding = head
             .headers
@@ -575,6 +641,7 @@ impl ModelService {
                             before_body: None,
                         });
                         exchange.finish(false, Some(503), Some("hook_failed"));
+                        recorder.finish(0, false, Some(503), Some("hook_failed"));
                         return Err(UNAVAILABLE.into());
                     }
                     log::record(json!({
@@ -611,7 +678,23 @@ impl ModelService {
                 before_headers: Some(&scrubbed_headers),
                 before_body: pre_hook_body.as_deref(),
             });
+            recorder.record_request_stopped(
+                &RecordRequestHead {
+                    attempt: 0,
+                    method: head.method.as_str(),
+                    path: stream_path,
+                    query: &target.query,
+                    headers: &head.headers,
+                    step: decision.step.as_ref(),
+                    prompt_refs: decision.prompt_refs.as_ref(),
+                    hook_changes: &decision.hook_changes,
+                    before_headers: Some(&scrubbed_headers),
+                    before_body: pre_hook_body.as_deref(),
+                },
+                code,
+            );
             exchange.finish(false, Some(code), Some("stopped_by_hook"));
+            recorder.finish(0, false, Some(code), Some("stopped_by_hook"));
             return Ok(response);
         }
         log_hook_modify(&exchange_id, &decision);
@@ -672,6 +755,19 @@ impl ModelService {
             before_headers: audit_before_headers,
             before_body: audit_before_body,
         });
+        // Stage 3: capture exact post-hook/post-auth request head (minus logins) on recorder feed.
+        recorder.record_request_start(&RecordRequestHead {
+            attempt: 0,
+            method: head.method.as_str(),
+            path: stream_path,
+            query: &target.query,
+            headers: &attempt_headers,
+            step: decision.step.as_ref(),
+            prompt_refs: decision.prompt_refs.as_ref(),
+            hook_changes: &decision.hook_changes,
+            before_headers: audit_before_headers,
+            before_body: audit_before_body,
+        });
 
         let mut retry_count = 0u32;
         let mut inspect_response = decision.inspect_response;
@@ -682,11 +778,13 @@ impl ModelService {
                 attempt_headers.remove(header::TRANSFER_ENCODING);
                 attempt_headers.insert(header::CONTENT_LENGTH, replay_bytes.len().into());
             }
-            emit_chunked_request_pieces(&exchange, &replay_bytes);
+            emit_chunked_request_pieces(&exchange, &recorder, 0, &replay_bytes);
             let mut send_ctx = SendContext {
                 permit: &permit,
                 exchange_stop: &mut exchange_stop,
                 exchange: &exchange,
+                recorder: &recorder,
+                attempt: 0,
                 binding: &binding,
                 log_id: &log_id,
             };
@@ -703,6 +801,7 @@ impl ModelService {
             let first_status = first.status().as_u16();
             if decision.retry_on_statuses.contains(&first_status) {
                 drop(first);
+                recorder.record_attempt_failed(0, first_status, "retry_status");
                 let retry_decision = match self
                     .hooks
                     .evaluate(&Question {
@@ -734,6 +833,7 @@ impl ModelService {
                             "exchange_id": exchange_id,
                         }));
                         exchange.finish(false, Some(503), Some("hook_failed"));
+                        recorder.finish(1, false, Some(503), Some("hook_failed"));
                         return Err(UNAVAILABLE.into());
                     }
                 };
@@ -743,6 +843,7 @@ impl ModelService {
                     let (code, response) = retry_decision.stop_response();
                     log_hook_stop("request", &exchange_id, code, retry_decision.actor.as_deref());
                     exchange.finish(false, Some(code), Some("stopped_by_hook"));
+                    recorder.finish(1, false, Some(code), Some("stopped_by_hook"));
                     return Ok(response);
                 }
                 log_hook_modify(&exchange_id, &retry_decision);
@@ -761,6 +862,21 @@ impl ModelService {
                     HeaderValue::from_str(retry_upstream.host()).map_err(|_| PROTOCOL_INVALID)?,
                 );
                 retry_count = 1;
+                exchange_guard.set_attempt(1);
+                send_ctx.attempt = 1;
+                recorder.record_request_start(&RecordRequestHead {
+                    attempt: 1,
+                    method: head.method.as_str(),
+                    path: stream_path,
+                    query: &target.query,
+                    headers: &retry_headers,
+                    step: retry_decision.step.as_ref().or(decision.step.as_ref()),
+                    prompt_refs: retry_decision.prompt_refs.as_ref().or(decision.prompt_refs.as_ref()),
+                    hook_changes: &retry_decision.hook_changes,
+                    before_headers: None,
+                    before_body: None,
+                });
+                record_chunked_request_pieces(&recorder, 1, &replay_bytes);
                 self.send_upstream(
                     head.method.clone(),
                     retry_uri,
@@ -776,18 +892,22 @@ impl ModelService {
         } else {
             let outgoing_body = match body {
                 RequestBody::Whole(bytes) => {
-                    emit_chunked_request_pieces(&exchange, &bytes);
+                    emit_chunked_request_pieces(&exchange, &recorder, 0, &bytes);
                     whole(bytes)
                 }
-                RequestBody::Streaming(incoming) => Sent::new(incoming, exchange.clone()).boxed_unsync(),
+                RequestBody::Streaming(incoming) => {
+                    Sent::new(incoming, exchange.clone(), recorder.clone(), 0).boxed_unsync()
+                }
                 RequestBody::Prefixed { prefix, rest } => {
-                    Sent::with_prefix(prefix, rest, exchange.clone()).boxed_unsync()
+                    Sent::with_prefix(prefix, rest, exchange.clone(), recorder.clone(), 0).boxed_unsync()
                 }
             };
             let mut send_ctx = SendContext {
                 permit: &permit,
                 exchange_stop: &mut exchange_stop,
                 exchange: &exchange,
+                recorder: &recorder,
+                attempt: 0,
                 binding: &binding,
                 log_id: &log_id,
             };
@@ -805,11 +925,20 @@ impl ModelService {
         if answer.status().is_redirection() {
             // Following a redirect could carry credentials to another place.
             exchange.finish(false, Some(answer.status().as_u16()), Some(ROUTE_UNENFORCEABLE.0));
+            recorder.finish(
+                retry_count,
+                false,
+                Some(answer.status().as_u16()),
+                Some(ROUTE_UNENFORCEABLE.0),
+            );
             return Err(ROUTE_UNENFORCEABLE.into());
         }
         let (mut parts, incoming) = answer.into_parts();
         let status = parts.status.as_u16();
         parts.headers = headers::for_client(&parts.headers)?;
+
+        // Stage 4: capture the raw model response head BEFORE any `proxy.response` hooks run.
+        recorder.record_raw_response_head(retry_count, status, &parts.headers);
 
         if inspect_response && self.hooks.is_enabled() {
             let scrubbed_resp_headers = self.stream.scrub_headers(&parts.headers);
@@ -827,11 +956,13 @@ impl ModelService {
             let head_decision = tokio::select! {
                 () = permit.stopped() => {
                     exchange.finish(false, Some(status), Some("route_stopped"));
+                    recorder.finish(retry_count, false, Some(status), Some("route_stopped"));
                     return Err(UNAVAILABLE.into());
                 }
                 stopped = exchange_stop.wait_for(Option::is_some) => {
                     let reason = stopped.ok().and_then(|v| v.clone()).unwrap_or_else(|| "stopped_by_hook".into());
                     exchange.finish(false, Some(status), Some(&reason));
+                    recorder.finish(retry_count, false, Some(status), Some(&reason));
                     return Err(UNAVAILABLE.into());
                 }
                 res = self.hooks.evaluate_response_head(&head_question) => match res {
@@ -844,6 +975,7 @@ impl ModelService {
                                 "exchange_id": exchange_id,
                             }));
                             exchange.finish(false, Some(503), Some("hook_failed"));
+                            recorder.finish(retry_count, false, Some(503), Some("hook_failed"));
                             return Err(UNAVAILABLE.into());
                         }
                         log::record(json!({
@@ -860,7 +992,17 @@ impl ModelService {
                 ResponseAction::Stop => {
                     let (code, response) = head_decision.stop_response();
                     log_hook_stop("response_head", &exchange_id, code, head_decision.actor.as_deref());
+                    recorder.record_response_hook_outcome(
+                        retry_count,
+                        "head",
+                        "stopped",
+                        head_decision.actor.as_deref(),
+                        head_decision.reason.as_deref(),
+                        Some(code),
+                        None,
+                    );
                     exchange.finish(false, Some(code), Some("stopped_by_hook"));
+                    recorder.finish(retry_count, false, Some(code), Some("stopped_by_hook"));
                     return Ok(response);
                 }
                 ResponseAction::Hold | ResponseAction::Replace => {
@@ -870,6 +1012,7 @@ impl ModelService {
                         "exchange_id": exchange_id,
                     }));
                     exchange.finish(false, Some(503), Some("hook_failed"));
+                    recorder.finish(retry_count, false, Some(503), Some("hook_failed"));
                     return Err(UNAVAILABLE.into());
                 }
                 ResponseAction::Pass => {}
@@ -885,6 +1028,15 @@ impl ModelService {
                     "headers_set_count": head_decision.headers_set.len(),
                     "headers_unset_count": head_decision.headers_unset.len(),
                 }));
+                recorder.record_response_hook_outcome(
+                    retry_count,
+                    "head",
+                    "modified",
+                    head_decision.actor.as_deref(),
+                    head_decision.reason.as_deref(),
+                    Some(status),
+                    None,
+                );
             }
             // Drop Content-Length so HTTP/1.1 uses chunked framing cleanly if piece lengths change.
             parts.headers.remove(header::CONTENT_LENGTH);
@@ -903,12 +1055,15 @@ impl ModelService {
                 path: stream_path.to_owned(),
                 query: scrubbed_query,
                 status,
+                attempt: retry_count,
                 trace_id: log_id,
             };
+            let (taken_exchange, taken_recorder) = exchange_guard.take();
             let inspected = InspectedBody::spawn(
                 incoming,
                 permit,
-                exchange_guard.take(),
+                taken_exchange,
+                taken_recorder,
                 exchange_stop,
                 exchange_slot,
                 self.hooks.clone(),
@@ -924,7 +1079,17 @@ impl ModelService {
             "harness": binding["harness"], "status": status, "retry_count": retry_count,
             "latency_ms": wall_ms() - started, "outcome": "ok",
         }));
-        let relayed = Relayed::new(incoming, permit, status, exchange_guard.take(), exchange_stop, exchange_slot);
+        let (taken_exchange, taken_recorder) = exchange_guard.take();
+        let relayed = Relayed::new(
+            incoming,
+            permit,
+            status,
+            retry_count,
+            taken_exchange,
+            taken_recorder,
+            exchange_stop,
+            exchange_slot,
+        );
         Ok(Response::from_parts(parts, relayed.boxed_unsync()))
     }
 

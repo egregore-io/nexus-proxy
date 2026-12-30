@@ -12,6 +12,7 @@ use super::AnyError;
 use crate::control_state::Permit;
 use crate::hooks::{ExchangeSlot, Hooks, ResponseAction, ResponseDecision, ResponsePieceQuestion, HookError};
 use crate::log;
+use crate::recorder_feed::RecorderExchange;
 use crate::refusal::UNAVAILABLE;
 use crate::stream::ExchangeStream;
 
@@ -37,15 +38,23 @@ pub struct Sent {
     prefix: VecDeque<Bytes>,
     body: Incoming,
     exchange: ExchangeStream,
+    recorder: RecorderExchange,
+    attempt: u32,
 }
 
 impl Sent {
-    pub fn new(body: Incoming, exchange: ExchangeStream) -> Self {
-        Self { prefix: VecDeque::new(), body, exchange }
+    pub fn new(body: Incoming, exchange: ExchangeStream, recorder: RecorderExchange, attempt: u32) -> Self {
+        Self { prefix: VecDeque::new(), body, exchange, recorder, attempt }
     }
 
-    pub fn with_prefix(prefix: VecDeque<Bytes>, body: Incoming, exchange: ExchangeStream) -> Self {
-        Self { prefix, body, exchange }
+    pub fn with_prefix(
+        prefix: VecDeque<Bytes>,
+        body: Incoming,
+        exchange: ExchangeStream,
+        recorder: RecorderExchange,
+        attempt: u32,
+    ) -> Self {
+        Self { prefix, body, exchange, recorder, attempt }
     }
 }
 
@@ -56,6 +65,7 @@ impl Body for Sent {
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, AnyError>>> {
         if let Some(chunk) = self.prefix.pop_front() {
             self.exchange.emit_request_piece(&chunk);
+            self.recorder.record_request_piece(self.attempt, &chunk);
             return Poll::Ready(Some(Ok(Frame::data(chunk))));
         }
         let frame = ready!(Pin::new(&mut self.body).poll_frame(cx)).transpose().map_err(|_| CallerLeft)?;
@@ -63,6 +73,7 @@ impl Body for Sent {
             && let Some(data) = frame.data_ref()
         {
             self.exchange.emit_request_piece(data);
+            self.recorder.record_request_piece(self.attempt, data);
         }
         Poll::Ready(frame.map(Ok))
     }
@@ -92,7 +103,9 @@ pub struct Relayed {
     body: Incoming,
     stopped: Pin<Box<dyn Future<Output = Option<String>> + Send>>,
     status: u16,
+    attempt: u32,
     exchange: ExchangeStream,
+    recorder: RecorderExchange,
     _slot: ExchangeSlot,
     _permit: Permit,
 }
@@ -110,16 +123,19 @@ async fn wait_stop(
 }
 
 impl Relayed {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         body: Incoming,
         permit: Permit,
         status: u16,
+        attempt: u32,
         exchange: ExchangeStream,
+        recorder: RecorderExchange,
         exchange_stop: watch::Receiver<Option<String>>,
         slot: ExchangeSlot,
     ) -> Self {
         let stopped = Box::pin(wait_stop(permit.stopped(), exchange_stop));
-        Self { stopped, body, status, exchange, _slot: slot, _permit: permit }
+        Self { stopped, body, status, attempt, exchange, recorder, _slot: slot, _permit: permit }
     }
 }
 
@@ -127,8 +143,10 @@ impl Drop for Relayed {
     fn drop(&mut self) {
         if self.body.is_end_stream() {
             self.exchange.finish(true, Some(self.status), None);
+            self.recorder.finish(self.attempt, true, Some(self.status), None);
         } else {
             self.exchange.finish(false, Some(self.status), Some("caller_closed"));
+            self.recorder.finish(self.attempt, false, Some(self.status), Some("caller_closed"));
         }
     }
 }
@@ -141,6 +159,7 @@ impl Body for Relayed {
         if let Poll::Ready(hook_reason) = self.stopped.as_mut().poll(cx) {
             let reason = hook_reason.as_deref().unwrap_or("route_stopped");
             self.exchange.finish(false, Some(self.status), Some(reason));
+            self.recorder.finish(self.attempt, false, Some(self.status), Some(reason));
             return Poll::Ready(Some(Err(UNAVAILABLE.into())));
         }
         loop {
@@ -149,16 +168,19 @@ impl Body for Relayed {
                     let Some(data) = frame.data_ref() else {
                         continue;
                     };
+                    self.recorder.record_raw_response_piece(self.attempt, data);
                     self.exchange.emit_response_piece(data);
                     return Poll::Ready(Some(Ok(frame)));
                 }
                 // A broken stream ends as an error, so the caller never takes a part for the whole.
                 Some(Err(error)) => {
                     self.exchange.finish(false, Some(self.status), Some("upstream_error"));
+                    self.recorder.finish(self.attempt, false, Some(self.status), Some("upstream_error"));
                     return Poll::Ready(Some(Err(error.into())));
                 }
                 None => {
                     self.exchange.finish(true, Some(self.status), None);
+                    self.recorder.finish(self.attempt, true, Some(self.status), None);
                     return Poll::Ready(None);
                 }
             }
@@ -169,6 +191,7 @@ impl Body for Relayed {
         let ended = self.body.is_end_stream();
         if ended {
             self.exchange.finish(true, Some(self.status), None);
+            self.recorder.finish(self.attempt, true, Some(self.status), None);
         }
         ended
     }
@@ -187,6 +210,7 @@ pub struct ResponseContext {
     pub path: String,
     pub query: String,
     pub status: u16,
+    pub attempt: u32,
     pub trace_id: String,
 }
 
@@ -194,7 +218,9 @@ pub struct ResponseContext {
 pub struct InspectedBody {
     rx: mpsc::Receiver<Result<Frame<Bytes>, AnyError>>,
     status: u16,
+    attempt: u32,
     exchange: ExchangeStream,
+    recorder: RecorderExchange,
     finished: bool,
 }
 
@@ -212,11 +238,14 @@ async fn send_data(
     tx: &mpsc::Sender<Result<Frame<Bytes>, AnyError>>,
     data: Bytes,
     exchange: &ExchangeStream,
+    recorder: &RecorderExchange,
+    attempt: u32,
     status: u16,
 ) -> bool {
     exchange.emit_response_piece(&data);
     if tx.send(Ok(Frame::data(data))).await.is_err() {
         exchange.finish(false, Some(status), Some("caller_closed"));
+        recorder.finish(attempt, false, Some(status), Some("caller_closed"));
         return false;
     }
     true
@@ -234,6 +263,7 @@ fn log_piece_error(exchange_id: &str, reason: Option<&str>) {
     log::record(rec);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn handle_piece_decision(
     result: Result<ResponseDecision, HookError>,
     fail_closed: bool,
@@ -242,6 +272,7 @@ async fn handle_piece_decision(
     held: &mut Vec<u8>,
     tx: &mpsc::Sender<Result<Frame<Bytes>, AnyError>>,
     exchange: &ExchangeStream,
+    recorder: &RecorderExchange,
     ctx: &ResponseContext,
 ) -> PieceOutcome {
     let decision = match result {
@@ -251,6 +282,7 @@ async fn handle_piece_decision(
                 held.clear();
                 log_piece_error(&ctx.exchange_id, None);
                 exchange.finish(false, Some(ctx.status), Some("hook_failed"));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some("hook_failed"));
                 send_error(tx, UNAVAILABLE.into()).await;
                 return PieceOutcome::Stop;
             }
@@ -266,10 +298,13 @@ async fn handle_piece_decision(
     match decision.action {
         ResponseAction::Pass => {
             if eof {
-                if !held.is_empty() && !send_data(tx, Bytes::from(std::mem::take(held)), exchange, ctx.status).await {
+                if !held.is_empty()
+                    && !send_data(tx, Bytes::from(std::mem::take(held)), exchange, recorder, ctx.attempt, ctx.status).await
+                {
                     return PieceOutcome::Stop;
                 }
                 exchange.finish(true, Some(ctx.status), None);
+                recorder.finish(ctx.attempt, true, Some(ctx.status), None);
                 return PieceOutcome::Stop;
             }
             let out = if held.is_empty() {
@@ -278,7 +313,7 @@ async fn handle_piece_decision(
                 held.extend_from_slice(&data);
                 Bytes::from(std::mem::take(held))
             };
-            if send_data(tx, out, exchange, ctx.status).await {
+            if send_data(tx, out, exchange, recorder, ctx.attempt, ctx.status).await {
                 PieceOutcome::Continue
             } else {
                 PieceOutcome::Stop
@@ -289,6 +324,7 @@ async fn handle_piece_decision(
                 held.clear();
                 log_piece_error(&ctx.exchange_id, Some("hold_at_eof"));
                 exchange.finish(false, Some(ctx.status), Some("hook_failed"));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some("hook_failed"));
                 send_error(tx, UNAVAILABLE.into()).await;
                 return PieceOutcome::Stop;
             }
@@ -296,6 +332,7 @@ async fn handle_piece_decision(
                 held.clear();
                 log_piece_error(&ctx.exchange_id, Some("hold_limit_exceeded"));
                 exchange.finish(false, Some(ctx.status), Some("hold_limit_exceeded"));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some("hold_limit_exceeded"));
                 send_error(tx, UNAVAILABLE.into()).await;
                 return PieceOutcome::Stop;
             }
@@ -310,14 +347,24 @@ async fn handle_piece_decision(
                 "exchange_id": ctx.exchange_id,
                 "actor": decision.actor,
             }));
+            recorder.record_response_hook_outcome(
+                ctx.attempt,
+                "piece",
+                "modified",
+                decision.actor.as_deref(),
+                decision.reason.as_deref(),
+                Some(ctx.status),
+                decision.data.as_deref(),
+            );
             if let Some(bytes) = decision.data
                 && !bytes.is_empty()
-                && !send_data(tx, Bytes::from(bytes), exchange, ctx.status).await
+                && !send_data(tx, Bytes::from(bytes), exchange, recorder, ctx.attempt, ctx.status).await
             {
                 return PieceOutcome::Stop;
             }
             if eof {
                 exchange.finish(true, Some(ctx.status), None);
+                recorder.finish(ctx.attempt, true, Some(ctx.status), None);
                 PieceOutcome::Stop
             } else {
                 PieceOutcome::Continue
@@ -332,13 +379,26 @@ async fn handle_piece_decision(
                 "actor": decision.actor,
             }));
             let reason = decision.reason.as_deref().unwrap_or("stopped_by_hook");
+            recorder.record_response_hook_outcome(
+                ctx.attempt,
+                "piece",
+                "stopped",
+                decision.actor.as_deref(),
+                Some(reason),
+                Some(ctx.status),
+                decision.data.as_deref(),
+            );
             if let Some(bytes) = decision.data {
-                if !bytes.is_empty() && !send_data(tx, Bytes::from(bytes), exchange, ctx.status).await {
+                if !bytes.is_empty()
+                    && !send_data(tx, Bytes::from(bytes), exchange, recorder, ctx.attempt, ctx.status).await
+                {
                     return PieceOutcome::Stop;
                 }
                 exchange.finish(false, Some(ctx.status), Some(reason));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some(reason));
             } else {
                 exchange.finish(false, Some(ctx.status), Some(reason));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some(reason));
                 send_error(tx, UNAVAILABLE.into()).await;
             }
             PieceOutcome::Stop
@@ -360,6 +420,7 @@ async fn pump_inspected(
     tx: mpsc::Sender<Result<Frame<Bytes>, AnyError>>,
     permit: Permit,
     exchange: ExchangeStream,
+    recorder: RecorderExchange,
     mut exchange_stop: watch::Receiver<Option<String>>,
     _slot: ExchangeSlot,
     hooks: Hooks,
@@ -373,17 +434,20 @@ async fn pump_inspected(
             () = tx.closed() => {
                 held.clear();
                 exchange.finish(false, Some(ctx.status), Some("caller_closed"));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some("caller_closed"));
                 return;
             }
             () = permit.stopped() => {
                 held.clear();
                 exchange.finish(false, Some(ctx.status), Some("route_stopped"));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some("route_stopped"));
                 send_error(&tx, UNAVAILABLE.into()).await;
                 return;
             }
             reason = wait_exchange_stop(&mut exchange_stop) => {
                 held.clear();
                 exchange.finish(false, Some(ctx.status), Some(&reason));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some(&reason));
                 send_error(&tx, UNAVAILABLE.into()).await;
                 return;
             }
@@ -392,12 +456,17 @@ async fn pump_inspected(
 
         let (data, eof) = match next {
             Some(Ok(frame)) => match frame.into_data() {
-                Ok(bytes) => (bytes, false),
+                Ok(bytes) => {
+                    // Stage 4: capture raw model bytes BEFORE `proxy.response` hooks run.
+                    recorder.record_raw_response_piece(ctx.attempt, &bytes);
+                    (bytes, false)
+                }
                 Err(_) => continue,
             },
             Some(Err(error)) => {
                 held.clear();
                 exchange.finish(false, Some(ctx.status), Some("upstream_error"));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some("upstream_error"));
                 send_error(&tx, error.into()).await;
                 return;
             }
@@ -424,17 +493,20 @@ async fn pump_inspected(
             () = tx.closed() => {
                 held.clear();
                 exchange.finish(false, Some(ctx.status), Some("caller_closed"));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some("caller_closed"));
                 return;
             }
             () = permit.stopped() => {
                 held.clear();
                 exchange.finish(false, Some(ctx.status), Some("route_stopped"));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some("route_stopped"));
                 send_error(&tx, UNAVAILABLE.into()).await;
                 return;
             }
             reason = wait_exchange_stop(&mut exchange_stop) => {
                 held.clear();
                 exchange.finish(false, Some(ctx.status), Some(&reason));
+                recorder.finish(ctx.attempt, false, Some(ctx.status), Some(&reason));
                 send_error(&tx, UNAVAILABLE.into()).await;
                 return;
             }
@@ -449,6 +521,7 @@ async fn pump_inspected(
             &mut held,
             &tx,
             &exchange,
+            &recorder,
             &ctx,
         )
         .await
@@ -460,19 +533,32 @@ async fn pump_inspected(
 }
 
 impl InspectedBody {
+    #[allow(clippy::too_many_arguments)]
     pub fn spawn(
         body: Incoming,
         permit: Permit,
         exchange: ExchangeStream,
+        recorder: RecorderExchange,
         exchange_stop: watch::Receiver<Option<String>>,
         slot: ExchangeSlot,
         hooks: Hooks,
         ctx: ResponseContext,
     ) -> Self {
         let status = ctx.status;
+        let attempt = ctx.attempt;
         let (tx, rx) = mpsc::channel(INSPECTED_CHANNEL_CAPACITY);
-        tokio::spawn(pump_inspected(body, tx, permit, exchange.clone(), exchange_stop, slot, hooks, ctx));
-        Self { rx, status, exchange, finished: false }
+        tokio::spawn(pump_inspected(
+            body,
+            tx,
+            permit,
+            exchange.clone(),
+            recorder.clone(),
+            exchange_stop,
+            slot,
+            hooks,
+            ctx,
+        ));
+        Self { rx, status, attempt, exchange, recorder, finished: false }
     }
 }
 
@@ -480,6 +566,7 @@ impl Drop for InspectedBody {
     fn drop(&mut self) {
         if !self.finished {
             self.exchange.finish(false, Some(self.status), Some("caller_closed"));
+            self.recorder.finish(self.attempt, false, Some(self.status), Some("caller_closed"));
         }
     }
 }

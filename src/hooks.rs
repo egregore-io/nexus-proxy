@@ -122,6 +122,7 @@ pub struct HookDecision {
     pub clear_content_encoding: bool,
     pub hook_changes: Vec<HookChange>,
     pub step: Option<Value>,
+    pub prompt_refs: Option<Value>,
     pub modified: bool,
 }
 
@@ -582,6 +583,12 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
         Some(_) => return Err(HookError::Malformed),
     };
 
+    let prompt_refs = match map.get("promptRefs") {
+        None | Some(Value::Null) => None,
+        Some(v) if v.is_array() => Some(v.clone()),
+        Some(_) => return Err(HookError::Malformed),
+    };
+
     let modified = match map.get("modified") {
         None | Some(Value::Null) => {
             replace_body.is_some()
@@ -619,6 +626,7 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
         clear_content_encoding,
         hook_changes,
         step,
+        prompt_refs,
         modified,
     })
 }

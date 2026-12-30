@@ -11,9 +11,13 @@ use crate::clock::{iso, wall_ms};
 
 const REPEAT_AFTER_MS: i64 = 10_000;
 /// Written to stderr when there is no log folder; the rest would be noise.
-const WORTH_STDERR: [&str; 2] = [
+const WORTH_STDERR: [&str; 6] = [
     "proxy.request.refused",
     "proxy.event.lost",
+    "proxy.recorder_spool.warn_half_ceiling",
+    "proxy.recorder_spool.warn_low_disk",
+    "proxy.recorder_spool.gap",
+    "proxy.recorder_spool.queue_overflow",
 ];
 
 fn folder() -> Option<PathBuf> {
