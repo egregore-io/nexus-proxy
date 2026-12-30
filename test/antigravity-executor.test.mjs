@@ -289,7 +289,7 @@ test("auxiliary CloudCode endpoints bypass hooks & retrieveUserQuotaSummary pass
     const snap = quotaObserver.snapshot();
     assert.equal(snap.length, 1);
     assert.equal(snap[0].harness, "agy");
-    assert.equal(snap[0].windows[0].window, "5h");
+    assert.equal(snap[0].windows[0].window, "gemini-pro · 5h");
     assert.equal(snap[0].windows[0].usedPercent, 25);
     assert.equal(snap[0].windows[0].resetsAtUnixSec, Math.floor(Date.parse("2026-12-13T12:00:00Z") / 1000));
   } finally {

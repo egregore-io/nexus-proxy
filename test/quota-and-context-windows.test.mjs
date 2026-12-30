@@ -113,6 +113,7 @@ test("Antigravity fetchAvailableModels populates contextWindowTokens on usage_ob
           JSON.stringify({
             groups: [
               {
+                groupId: "group-a",
                 name: "Gemini 3 Pro",
                 buckets: [
                   {
@@ -120,6 +121,14 @@ test("Antigravity fetchAvailableModels populates contextWindowTokens on usage_ob
                     remainingFraction: 0.72,
                     resetTime: "2026-12-18T00:00:00Z",
                   },
+                  { window: "weekly", remainingFraction: 0.6 },
+                ],
+              },
+              {
+                name: "Claude and GPT",
+                buckets: [
+                  { window: "weekly", remainingFraction: 0.4 },
+                  { window: "5h", remainingFraction: 0.2 },
                 ],
               },
             ],
@@ -186,9 +195,12 @@ test("Antigravity fetchAvailableModels populates contextWindowTokens on usage_ob
   const quotaEv = events.find((e) => e.kind === "quota_observed");
   assert.ok(quotaEv, "expected quota_observed from retrieveUserQuotaSummary");
   assert.equal(quotaEv.accountRef, "acc_agy_quota");
-  assert.equal(quotaEv.windows.length, 1);
-  assert.equal(quotaEv.windows[0].window, "5h");
-  assert.equal(quotaEv.windows[0].usedPercent, 28);
+  assert.deepEqual(quotaEv.windows.map((w) => [w.window, w.usedPercent]), [
+    ["Gemini 3 Pro · 5h", 28],
+    ["Gemini 3 Pro · weekly", 40],
+    ["Claude and GPT · weekly", 60],
+    ["Claude and GPT · 5h", 80],
+  ]);
 
   const usageEv = events.find((e) => e.kind === "usage_observed");
   assert.ok(usageEv, "expected usage_observed from generateContent");
@@ -370,4 +382,59 @@ test("Codex GET /wham/usage emits quota_observed and GET /v1/models populates co
   const serialized = JSON.stringify(events);
   assert.ok(!serialized.includes("SECRET-CHATGPT-OAUTH-JWT"));
   assert.ok(!serialized.includes("user@example.com"));
+});
+
+test("working agents share one stale quota refresh per account with the selected Google sign-in", async (t) => {
+  const reads = [];
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/v1internal:retrieveUserQuotaSummary") {
+      reads.push(req.headers.authorization);
+      res.end(JSON.stringify({ groups: [{ name: "Gemini", buckets: [{ window: "weekly", remainingFraction: 0.41 }] }] }));
+    } else {
+      res.end(JSON.stringify({ response: { modelVersion: "gemini", candidates: [] } }));
+    }
+  });
+  const origin = await listen(upstream);
+  t.after(() => close(upstream));
+  const events = [];
+  let clock = Date.now();
+  const proxy = createModelServer({
+    now: () => clock,
+    state: {
+      async admitModelRequest(token, digest, options) {
+        const agentId = token[0];
+        const accountRef = agentId === "c" ? "acc_work" : "acc_personal";
+        const permit = await fakeState({ harness: "agy", accountRef, bindingId: token.slice(0, 32) })
+          .admitModelRequest(token, digest, options);
+        const binding = { ...permit.claim().binding, agentId, sessionId: "session_" + agentId };
+        return { ...permit, binding, claim: () => ({ binding }) };
+      },
+    },
+    upstreams: { "google.cloudcode": { origin, basePath: "" } },
+    allowLoopbackHttpForTests: true,
+    proxyRequestEvaluator: async ({ agentId }) => agentId === "c"
+      ? { allow: true, accountRef: "acc_work", headersSet: { Authorization: "Bearer work" } }
+      : { allow: true, accountRef: "acc_personal" },
+    onEvent: event => { if (event.kind === "quota_observed") events.push(event); },
+  });
+  const local = await listen(proxy);
+  t.after(() => close(proxy));
+  const post = (agent, call = "generateContent") => send(local, "POST",
+    `/a/${agent.repeat(64)}/antigravity/v1internal:${call}`,
+    JSON.stringify({ model: "gemini", request: {} }), { authorization: "Bearer personal" });
+  await post("a", "retrieveUserQuotaSummary");
+  await post("c", "retrieveUserQuotaSummary");
+  clock += 600_000;
+  await post("b");
+  assert.deepEqual(reads, ["Bearer personal", "Bearer work"]);
+  clock++;
+  await Promise.all([post("a"), post("b")]);
+  await post("c");
+  await t.waitFor(() => events.length >= 4, { timeout: 2000 });
+  await post("b");
+  assert.deepEqual(reads, ["Bearer personal", "Bearer work", "Bearer personal", "Bearer work"]);
+  assert.deepEqual(events.slice(2).map(e => e.accountRef).sort(), ["acc_personal", "acc_work"]);
+  assert.equal(events[2].windows[0].window, "Gemini · weekly");
 });

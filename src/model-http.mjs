@@ -26,6 +26,7 @@ import {
   resolveCodexUpstream,
 } from "./codex-executor.mjs";
 import {
+  DEFAULT_ANTIGRAVITY_ORIGIN,
   extractAntigravityModelContextWindows,
   extractAntigravityQuotaSummary,
   extractAntigravityUsage,
@@ -1020,6 +1021,71 @@ export function createModelServer({ state, upstreams, codexChatgptUpstream = nul
     );
   }
   const active = new Set();
+  // No background poll. A successful generation can refresh its own account.
+  // Keep only deadlines and pending requests, never a reusable credential.
+  const quotaDue = new Map();
+  const quotaReads = new Map();
+  const deferQuota = (account, delay) => {
+    quotaDue.delete(account);
+    if (quotaDue.size >= 2048) quotaDue.delete(quotaDue.keys().next().value);
+    quotaDue.set(account, now() + delay);
+  };
+  const refreshQuota = (destination, headers, binding, accountRef) => {
+    if (closed || !accountRef || accountRef === "unknown-login" || !binding.bindingId ||
+        lastAttachedAccountByBinding.get(binding.bindingId) !== accountRef ||
+        quotaReads.has(accountRef) || quotaReads.size >= 8) return;
+    // Allow the client's startup reading to arrive first.
+    if (!quotaDue.has(accountRef)) return deferQuota(accountRef, 600_000);
+    if (now() <= quotaDue.get(accountRef)) return;
+    if (destination.basePath || (destination.origin !== DEFAULT_ANTIGRAVITY_ORIGIN &&
+        destination.origin !== "https://cloudcode-pa.googleapis.com" &&
+        !(allowLoopbackHttpForTests && !destination.tls))) return;
+    let authorization;
+    for (let i = 0; i < headers.length; i += 2) {
+      if (headers[i].toLowerCase() !== "authorization") continue;
+      if (authorization) return;
+      authorization = headers[i + 1];
+    }
+    if (typeof authorization !== "string" || !/^Bearer [^\s]+$/i.test(authorization)) return;
+    const { agentId, sessionId, bindingId } = binding;
+    deferQuota(accountRef, 60_000);
+    const request = destination.tls ? httpsRequest : httpRequest;
+    const read = request(destination.origin + "/v1internal:retrieveUserQuotaSummary", {
+      method: "POST", agent: false, signal: AbortSignal.timeout(10_000),
+      headers: { authorization, "content-type": "application/json", "content-length": 2 },
+    }, response => {
+      if (response.statusCode !== 200) return response.destroy();
+      const chunks = [];
+      let size = 0;
+      response.on("error", () => {});
+      response.on("data", chunk => {
+        size += chunk.length;
+        if (size > 65536) return response.destroy();
+        chunks.push(chunk);
+      });
+      response.once("end", () => {
+        if (closed || size > 65536 || !response.complete || quotaReads.get(accountRef) !== read ||
+            lastAttachedAccountByBinding.get(bindingId) !== accountRef) return;
+        try {
+          const windows = extractAntigravityQuotaSummary(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+          if (!windows.length) return;
+          const ts = now();
+          deferQuota(accountRef, 600_000);
+          (quotaObserver ?? metricsCollector?.quotaObserver)?.observeWindows?.({
+            bindingId, harness: "agy", accountRef, windows, nowMs: ts,
+          });
+          emitEvent({ kind: "quota_observed", lane: "analytics", agentId, sessionId,
+            provider: "google", harness: "agy", accountRef, windows, retryAfterSec: null, ts });
+        } catch { /* Invalid provider responses never replace an existing reading. */ }
+      });
+    });
+    quotaReads.set(accountRef, read);
+    read.once("error", () => {});
+    read.once("close", () => {
+      if (quotaReads.get(accountRef) === read) quotaReads.delete(accountRef);
+    });
+    read.end("{}");
+  };
   const upstreamAgents = new Map();
   const effectiveUpstreamIdleTimeoutMs = bound(upstreamIdleTimeoutMs, 50, 60_000);
   const UPSTREAM_KEEPALIVE_MS = Math.min(10_000, effectiveUpstreamIdleTimeoutMs);
@@ -1947,6 +2013,12 @@ export function createModelServer({ state, upstreams, codexChatgptUpstream = nul
           const streamResponseToClient = (responseHeaders, prefixBuffer = null) => {
             if (response.statusCode >= 200 && response.statusCode < 300) {
               activeRateLimiter?.recordSuccess(accountKey, modelKey);
+              if (selected.protocol === "google.cloudcode" && selected.isGenerationRequest &&
+                  activeDecision?.allow === true && activeDecision.accountRef) {
+                try {
+                  refreshQuota(effectiveDestination, attemptHeaders, authority.binding, getEffectiveAccountRef());
+                } catch { /* Quota refresh must never interrupt a generation. */ }
+              }
             }
             const errorKind = classifyUpstreamStatus(response.statusCode);
             if (errorKind) {
@@ -2370,7 +2442,15 @@ export function createModelServer({ state, upstreams, codexChatgptUpstream = nul
                       });
                     };
                     if (selected.observeAntigravityQuota) {
-                      emitAllowlistedQuota(extractAntigravityQuotaSummary(parsed));
+                      const windows = extractAntigravityQuotaSummary(parsed);
+                      const account = getEffectiveAccountRef();
+                      if (windows.length && account && response.statusCode === 200) {
+                        deferQuota(account, 600_000);
+                        // A normal client reading supersedes an outstanding refresh.
+                        quotaReads.get(account)?.destroy();
+                        quotaReads.delete(account);
+                      }
+                      emitAllowlistedQuota(windows);
                     } else if (selected.observeClaudeQuota) {
                       emitAllowlistedQuota(extractClaudeOAuthUsage(parsed));
                     } else if (selected.observeCodexQuota) {
@@ -3217,6 +3297,9 @@ export function createModelServer({ state, upstreams, codexChatgptUpstream = nul
   const closeModel = () => {
     if (!closing) {
       closed = true;
+      for (const read of quotaReads.values()) read.destroy();
+      quotaReads.clear();
+      quotaDue.clear();
       flushAllSlotWaitSummaries();
       for (const entry of active) entry.controller.abort();
       server.closeIdleConnections?.();
