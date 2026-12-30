@@ -69,3 +69,39 @@ test("daemon event forwarder propagates traceId into IPC requestId and logs non-
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("daemon event forwarder attaches pluginToken on wire without persisting it to disk queue", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "nexus-proxy-tok-"));
+  const queuePath = join(dir, "events.jsonl");
+  try {
+    const frames = [];
+    const forwarder = createDaemonEventForwarder({
+      socketPath: "/tmp/nonexistent-nexus-daemon.sock",
+      token: "tok_test",
+      pluginToken: "nx_plg_boot_secret",
+      queuePath,
+      autoStart: false,
+      sendFrame: async (_socketPath, frame) => {
+        const len = frame.readUInt32BE(0);
+        frames.push(JSON.parse(frame.subarray(4, 4 + len).toString("utf8")));
+        throw new Error("daemon offline");
+      },
+    });
+    forwarder({
+      kind: "input_seen",
+      traceId: "tr_proxy_tok_1",
+      agentId: "a_1",
+      sessionId: "s_1",
+    });
+    await forwarder.flush();
+    forwarder.close();
+
+    assert.equal(frames.length, 1);
+    assert.equal(frames[0].call.params.pluginToken, "nx_plg_boot_secret");
+    const saved = readFileSync(queuePath, "utf8");
+    assert.ok(saved.includes("tr_proxy_tok_1"));
+    assert.ok(!saved.includes("nx_plg_boot_secret"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
