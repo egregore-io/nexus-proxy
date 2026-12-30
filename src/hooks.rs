@@ -16,7 +16,7 @@ use hyper::{Response, StatusCode};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
@@ -31,6 +31,8 @@ const DEFAULT_HOOK_TIMEOUT: Duration = Duration::from_secs(20);
 const MIN_HOOK_TIMEOUT_MS: u64 = 50;
 const MAX_HOOK_TIMEOUT_MS: u64 = 60_000;
 const MAX_STOP_BODY_BYTES: usize = 65_536;
+pub const DEFAULT_REQUEST_HOOK_MAX_BODY_BYTES: usize = 8 * 1024 * 1024;
+pub const HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Why a hook call could not produce a usable decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,12 +62,44 @@ pub struct Question<'a> {
     pub retry_attempt: u32,
     pub upstream_status: Option<u16>,
     pub retry_token: Option<&'a str>,
+    pub body_included: bool,
+    pub body_base64: Option<&'a str>,
+    pub content_encoding: Option<&'a str>,
+    pub body_omitted_reason: Option<&'a str>,
+}
+
+/// Audit entry describing one plugin that modified or stopped a request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HookChange {
+    pub plugin_id: String,
+    pub action: String,
+    pub reason: Option<String>,
+    pub body_changed: bool,
+    pub headers_changed: bool,
+    pub upstream_changed: bool,
+}
+
+impl HookChange {
+    pub fn to_json(&self) -> Value {
+        let mut obj = json!({
+            "pluginId": self.plugin_id,
+            "action": self.action,
+            "bodyChanged": self.body_changed,
+            "headersChanged": self.headers_changed,
+            "upstreamChanged": self.upstream_changed,
+        });
+        if let Some(ref reason) = self.reason {
+            obj["reason"] = reason.clone().into();
+        }
+        obj
+    }
 }
 
 /// Validated generic decision returned by Nexus's `proxy.request` hook chain.
 #[derive(Debug, Clone, Default)]
 pub struct HookDecision {
     pub allow: bool,
+    pub need_body: bool,
     pub status: Option<u16>,
     pub body: Option<Value>,
     pub reason: Option<String>,
@@ -81,6 +115,13 @@ pub struct HookDecision {
     pub inspect_response: bool,
     pub request_fail_closed: Option<bool>,
     pub response_fail_closed: Option<bool>,
+    pub request_include_body: Option<bool>,
+    pub request_max_body_bytes: Option<usize>,
+    pub replace_body: Option<Vec<u8>>,
+    pub replace_content_encoding: Option<String>,
+    pub clear_content_encoding: bool,
+    pub hook_changes: Vec<HookChange>,
+    pub step: Option<Value>,
     pub modified: bool,
 }
 
@@ -91,6 +132,7 @@ impl HookDecision {
 
     pub fn has_mutations(&self) -> bool {
         self.modified
+            || self.replace_body.is_some()
             || !self.headers_set.is_empty()
             || !self.headers_append.is_empty()
             || !self.headers_unset.is_empty()
@@ -304,6 +346,11 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
         Some(Value::Bool(flag)) => *flag,
         Some(_) => return Err(HookError::Malformed),
     };
+    let need_body = match map.get("needBody") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(HookError::Malformed),
+    };
     let status = match map.get("status") {
         None | Some(Value::Null) => None,
         Some(v) => {
@@ -430,9 +477,115 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
         Some(_) => return Err(HookError::Malformed),
     };
 
+    let request_include_body = match map.get("requestIncludeBody") {
+        None | Some(Value::Null) => None,
+        Some(Value::Bool(flag)) => Some(*flag),
+        Some(_) => return Err(HookError::Malformed),
+    };
+
+    let request_max_body_bytes = match map.get("requestMaxBodyBytes") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let n = v.as_u64().and_then(|raw| usize::try_from(raw).ok()).ok_or(HookError::Malformed)?;
+            if n == 0 {
+                return Err(HookError::Malformed);
+            }
+            Some(n.min(HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES))
+        }
+    };
+
+    let replace_body = match map.get("replaceBodyBase64") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(encoded)) => {
+            let decoded = BASE64.decode(encoded).map_err(|_| HookError::Malformed)?;
+            if decoded.len() > HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES {
+                return Err(HookError::Malformed);
+            }
+            Some(decoded)
+        }
+        Some(_) => return Err(HookError::Malformed),
+    };
+
+    let replace_content_encoding = match map.get("replaceContentEncoding") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        }
+        Some(_) => return Err(HookError::Malformed),
+    };
+
+    let clear_content_encoding = match map.get("clearContentEncoding") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(flag)) => *flag,
+        Some(_) => return Err(HookError::Malformed),
+    };
+
+    let mut hook_changes = Vec::new();
+    if let Some(val) = map.get("hookChanges")
+        && !val.is_null()
+    {
+        let Some(items) = val.as_array() else { return Err(HookError::Malformed) };
+        for item in items {
+            let Some(obj) = item.as_object() else { return Err(HookError::Malformed) };
+            let plugin_id = obj
+                .get("pluginId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or(HookError::Malformed)?
+                .to_owned();
+            let action = obj
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| matches!(*s, "modified" | "stopped"))
+                .ok_or(HookError::Malformed)?
+                .to_owned();
+            let change_reason = match obj.get("reason") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+                }
+                Some(_) => return Err(HookError::Malformed),
+            };
+            let body_changed = match obj.get("bodyChanged") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(HookError::Malformed),
+            };
+            let headers_changed = match obj.get("headersChanged") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(HookError::Malformed),
+            };
+            let upstream_changed = match obj.get("upstreamChanged") {
+                None | Some(Value::Null) => false,
+                Some(Value::Bool(b)) => *b,
+                Some(_) => return Err(HookError::Malformed),
+            };
+            hook_changes.push(HookChange {
+                plugin_id,
+                action,
+                reason: change_reason,
+                body_changed,
+                headers_changed,
+                upstream_changed,
+            });
+        }
+    }
+
+    let step = match map.get("step") {
+        None | Some(Value::Null) => None,
+        Some(v) if v.is_object() => Some(v.clone()),
+        Some(_) => return Err(HookError::Malformed),
+    };
+
     let modified = match map.get("modified") {
         None | Some(Value::Null) => {
-            !headers_set.is_empty()
+            replace_body.is_some()
+                || !headers_set.is_empty()
                 || !headers_append.is_empty()
                 || !headers_unset.is_empty()
                 || upstream_override.is_some()
@@ -443,6 +596,7 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
 
     Ok(HookDecision {
         allow,
+        need_body,
         status,
         body,
         reason,
@@ -458,6 +612,13 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
         inspect_response,
         request_fail_closed,
         response_fail_closed,
+        request_include_body,
+        request_max_body_bytes,
+        replace_body,
+        replace_content_encoding,
+        clear_content_encoding,
+        hook_changes,
+        step,
         modified,
     })
 }
@@ -569,6 +730,8 @@ pub struct Hooks {
     timeout: Duration,
     request_fail_closed: Arc<AtomicBool>,
     response_fail_closed: Arc<AtomicBool>,
+    request_include_body: Arc<AtomicBool>,
+    request_max_body_bytes: Arc<AtomicUsize>,
 }
 
 impl Default for Hooks {
@@ -577,11 +740,11 @@ impl Default for Hooks {
     }
 }
 
-fn parse_env_fail_closed(var: &str, default_closed: bool) -> bool {
+fn parse_env_bool(var: &str, default_val: bool) -> bool {
     match std::env::var(var).ok().as_deref().map(str::trim) {
-        Some("0") | Some("false") | Some("open") => false,
-        Some("1") | Some("true") | Some("closed") => true,
-        _ => default_closed,
+        Some("0") | Some("false") | Some("open") | Some("no") => false,
+        Some("1") | Some("true") | Some("closed") | Some("yes") => true,
+        _ => default_val,
     }
 }
 
@@ -593,15 +756,46 @@ impl Hooks {
             .and_then(|raw| raw.trim().parse::<u64>().ok())
             .map(|ms| Duration::from_millis(ms.clamp(MIN_HOOK_TIMEOUT_MS, MAX_HOOK_TIMEOUT_MS)))
             .unwrap_or(DEFAULT_HOOK_TIMEOUT);
-        let request_fail_closed = Arc::new(AtomicBool::new(parse_env_fail_closed(
+        let request_fail_closed = Arc::new(AtomicBool::new(parse_env_bool(
             "NEXUS_PROXY_REQUEST_HOOKS_FAIL_CLOSED",
             true,
         )));
-        let response_fail_closed = Arc::new(AtomicBool::new(parse_env_fail_closed(
+        let response_fail_closed = Arc::new(AtomicBool::new(parse_env_bool(
             "NEXUS_PROXY_RESPONSE_HOOKS_FAIL_CLOSED",
             true,
         )));
-        Self { endpoint_file, plugin_token, timeout, request_fail_closed, response_fail_closed }
+        let request_include_body = Arc::new(AtomicBool::new(parse_env_bool(
+            "NEXUS_PROXY_REQUEST_HOOKS_INCLUDE_BODY",
+            false,
+        )));
+        let max_body = std::env::var("NEXUS_PROXY_REQUEST_HOOKS_MAX_BODY_BYTES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<usize>().ok())
+            .filter(|&n| n > 0)
+            .map(|n| n.min(HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES))
+            .unwrap_or(DEFAULT_REQUEST_HOOK_MAX_BODY_BYTES);
+        let request_max_body_bytes = Arc::new(AtomicUsize::new(max_body));
+        Self {
+            endpoint_file,
+            plugin_token,
+            timeout,
+            request_fail_closed,
+            response_fail_closed,
+            request_include_body,
+            request_max_body_bytes,
+        }
+    }
+
+    /// True when at least one active `proxy.request` hook opted into inspecting the request body.
+    pub fn should_include_request_body(&self) -> bool {
+        self.request_include_body.load(Ordering::Relaxed)
+    }
+
+    /// Current byte ceiling for buffering request bodies for opting `proxy.request` hooks.
+    pub fn request_max_body_bytes(&self) -> usize {
+        self.request_max_body_bytes
+            .load(Ordering::Relaxed)
+            .clamp(1, HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES)
     }
 
     /// True when a core failure/timeout on `proxy.request` must refuse the request.
@@ -625,6 +819,18 @@ impl Hooks {
         }
         if let Some(flag) = response_closed {
             self.response_fail_closed.store(flag, Ordering::Relaxed);
+        }
+    }
+
+    fn update_request_body_policy(&self, include_body: Option<bool>, max_body_bytes: Option<usize>) {
+        if let Some(flag) = include_body {
+            self.request_include_body.store(flag, Ordering::Relaxed);
+        }
+        if let Some(limit) = max_body_bytes {
+            self.request_max_body_bytes.store(
+                limit.clamp(1, HARD_CAP_REQUEST_HOOK_MAX_BODY_BYTES),
+                Ordering::Relaxed,
+            );
         }
     }
 
@@ -654,7 +860,17 @@ impl Hooks {
             "retryAttempt": question.retry_attempt,
             "upstreamStatus": question.upstream_status,
             "retryToken": question.retry_token,
+            "bodyIncluded": question.body_included,
         });
+        if let Some(encoded) = question.body_base64 {
+            params["bodyBase64"] = encoded.into();
+        }
+        if let Some(encoding) = question.content_encoding {
+            params["contentEncoding"] = encoding.into();
+        }
+        if let Some(reason) = question.body_omitted_reason {
+            params["bodyOmittedReason"] = reason.into();
+        }
         if !self.plugin_token.is_empty() {
             params["pluginToken"] = self.plugin_token.clone().into();
         }
@@ -669,6 +885,7 @@ impl Hooks {
         .await?;
         let decision = parse_decision(raw)?;
         self.update_fail_policy(decision.request_fail_closed, decision.response_fail_closed);
+        self.update_request_body_policy(decision.request_include_body, decision.request_max_body_bytes);
         Ok(decision)
     }
 
@@ -824,8 +1041,40 @@ mod tests {
         assert_eq!(parse_decision(json!({"retryOnStatuses": [200]})).unwrap_err(), HookError::Malformed);
         assert_eq!(parse_decision(json!({"status": 200})).unwrap_err(), HookError::Malformed);
         assert_eq!(parse_decision(json!({"inspectResponse": "yes"})).unwrap_err(), HookError::Malformed);
+        assert_eq!(parse_decision(json!({"needBody": "yes"})).unwrap_err(), HookError::Malformed);
+        assert_eq!(parse_decision(json!({"requestMaxBodyBytes": 0})).unwrap_err(), HookError::Malformed);
+        assert_eq!(parse_decision(json!({"replaceBodyBase64": "!!!not-base64!!!"})).unwrap_err(), HookError::Malformed);
+        assert_eq!(
+            parse_decision(json!({"hookChanges": [{"pluginId": "p1", "action": "unknown"}]})).unwrap_err(),
+            HookError::Malformed
+        );
         assert!(!parse_decision(json!({})).unwrap().inspect_response);
         assert!(parse_decision(json!({"inspectResponse": true})).unwrap().inspect_response);
+        let with_body = parse_decision(json!({
+            "allow": true,
+            "requestIncludeBody": true,
+            "requestMaxBodyBytes": 1024,
+            "replaceBodyBase64": BASE64.encode(b"updated-body"),
+            "clearContentEncoding": true,
+            "hookChanges": [{
+                "pluginId": "body-editor",
+                "action": "modified",
+                "reason": "redacted",
+                "bodyChanged": true,
+                "headersChanged": false,
+                "upstreamChanged": false
+            }],
+            "step": {"stepNumber": 1000000001, "stepId": "st_1"}
+        }))
+        .unwrap();
+        assert_eq!(with_body.replace_body.as_deref(), Some(b"updated-body".as_slice()));
+        assert!(with_body.clear_content_encoding);
+        assert_eq!(with_body.request_include_body, Some(true));
+        assert_eq!(with_body.request_max_body_bytes, Some(1024));
+        assert_eq!(with_body.hook_changes.len(), 1);
+        assert_eq!(with_body.hook_changes[0].plugin_id, "body-editor");
+        assert!(with_body.hook_changes[0].body_changed);
+        assert_eq!(with_body.step.as_ref().unwrap()["stepNumber"], 1000000001);
     }
 
     #[test]

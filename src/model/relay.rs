@@ -3,6 +3,7 @@
 use http_body_util::BodyExt;
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll, ready};
 use tokio::sync::{mpsc, watch};
@@ -29,15 +30,22 @@ impl std::fmt::Display for CallerLeft {
 
 impl std::error::Error for CallerLeft {}
 
-/// A request that streams from the caller to the upstream byte for byte.
+/// A request that streams from the caller to the upstream byte for byte,
+/// optionally replaying already-read leading chunks when an oversized body
+/// bypasses a fail-open body hook.
 pub struct Sent {
+    prefix: VecDeque<Bytes>,
     body: Incoming,
     exchange: ExchangeStream,
 }
 
 impl Sent {
     pub fn new(body: Incoming, exchange: ExchangeStream) -> Self {
-        Self { body, exchange }
+        Self { prefix: VecDeque::new(), body, exchange }
+    }
+
+    pub fn with_prefix(prefix: VecDeque<Bytes>, body: Incoming, exchange: ExchangeStream) -> Self {
+        Self { prefix, body, exchange }
     }
 }
 
@@ -46,6 +54,10 @@ impl Body for Sent {
     type Error = AnyError;
 
     fn poll_frame(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Result<Frame<Bytes>, AnyError>>> {
+        if let Some(chunk) = self.prefix.pop_front() {
+            self.exchange.emit_request_piece(&chunk);
+            return Poll::Ready(Some(Ok(Frame::data(chunk))));
+        }
         let frame = ready!(Pin::new(&mut self.body).poll_frame(cx)).transpose().map_err(|_| CallerLeft)?;
         if let Some(frame) = &frame
             && let Some(data) = frame.data_ref()
@@ -56,11 +68,21 @@ impl Body for Sent {
     }
 
     fn is_end_stream(&self) -> bool {
-        self.body.is_end_stream()
+        self.prefix.is_empty() && self.body.is_end_stream()
     }
 
     fn size_hint(&self) -> SizeHint {
-        self.body.size_hint()
+        if self.prefix.is_empty() {
+            return self.body.size_hint();
+        }
+        let extra: u64 = self.prefix.iter().map(|chunk| chunk.len() as u64).sum();
+        let inner = self.body.size_hint();
+        let mut hint = SizeHint::new();
+        hint.set_lower(inner.lower().saturating_add(extra));
+        if let Some(upper) = inner.upper() {
+            hint.set_upper(upper.saturating_add(extra));
+        }
+        hint
     }
 }
 

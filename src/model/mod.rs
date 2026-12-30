@@ -5,6 +5,8 @@
 mod headers;
 mod relay;
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as BASE64;
 use http_body_util::combinators::UnsyncBoxBody;
 use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::{Bytes, Incoming};
@@ -18,6 +20,7 @@ use rustls::RootCertStore;
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::pem::PemObject;
 use serde_json::json;
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -155,14 +158,29 @@ pub struct ModelService {
     client: UpstreamClient,
 }
 
+/// Maximum bytes per `request_piece` emitted to `RawStream` so multi-megabyte
+/// buffered bodies never saturate the ring in a single frame.
+const PIECE_CHUNK_BYTES: usize = 256 * 1024;
+
+fn emit_chunked_request_pieces(exchange: &ExchangeStream, bytes: &[u8]) {
+    for chunk in bytes.chunks(PIECE_CHUNK_BYTES) {
+        exchange.emit_request_piece(chunk);
+    }
+}
+
 /// Ensures every emitted `start` gets a matching `end` if forwarding stops early.
 struct ExchangeGuard {
     exchange: Option<ExchangeStream>,
+    started: bool,
 }
 
 impl ExchangeGuard {
     fn new(exchange: ExchangeStream) -> Self {
-        Self { exchange: Some(exchange) }
+        Self { exchange: Some(exchange), started: false }
+    }
+
+    fn mark_started(&mut self) {
+        self.started = true;
     }
 
     fn take(&mut self) -> ExchangeStream {
@@ -172,6 +190,9 @@ impl ExchangeGuard {
 
 impl Drop for ExchangeGuard {
     fn drop(&mut self) {
+        if !self.started {
+            return;
+        }
         if let Some(exchange) = &self.exchange {
             exchange.finish(false, None, Some("cancelled"));
         }
@@ -181,6 +202,87 @@ impl Drop for ExchangeGuard {
 enum RequestBody {
     Whole(Bytes),
     Streaming(Incoming),
+    Prefixed { prefix: VecDeque<Bytes>, rest: Incoming },
+}
+
+/// Buffer up to `max_bytes` from `body` so opting `proxy.request` hooks can inspect or
+/// replace it. If a streaming body exceeds `max_bytes`, buffering stops immediately and
+/// returns `RequestBody::Prefixed` so a fail-open hook still forwards the full request
+/// byte for byte without truncation.
+async fn buffer_body_for_hooks(
+    body: RequestBody,
+    max_bytes: usize,
+) -> Result<(RequestBody, Option<Bytes>, Option<&'static str>), Stop> {
+    match body {
+        RequestBody::Whole(bytes) => {
+            if bytes.len() <= max_bytes {
+                Ok((RequestBody::Whole(bytes.clone()), Some(bytes), None))
+            } else {
+                Ok((RequestBody::Whole(bytes), None, Some("too_large")))
+            }
+        }
+        RequestBody::Prefixed { prefix, rest } => Ok((RequestBody::Prefixed { prefix, rest }, None, Some("too_large"))),
+        RequestBody::Streaming(mut incoming) => {
+            let mut chunks: VecDeque<Bytes> = VecDeque::new();
+            let mut total: usize = 0;
+            while let Some(frame_res) = incoming.frame().await {
+                let frame = frame_res.map_err(|_| PROTOCOL_INVALID)?;
+                if let Ok(data) = frame.into_data() {
+                    if data.is_empty() {
+                        continue;
+                    }
+                    total = total.saturating_add(data.len());
+                    chunks.push_back(data);
+                    if total > max_bytes {
+                        return Ok((
+                            RequestBody::Prefixed { prefix: chunks, rest: incoming },
+                            None,
+                            Some("too_large"),
+                        ));
+                    }
+                }
+            }
+            let mut assembled = Vec::with_capacity(total);
+            for chunk in chunks {
+                assembled.extend_from_slice(&chunk);
+            }
+            let bytes = Bytes::from(assembled);
+            Ok((RequestBody::Whole(bytes.clone()), Some(bytes), None))
+        }
+    }
+}
+
+async fn collect_replay_bytes(body: RequestBody) -> Result<Bytes, Stop> {
+    match body {
+        RequestBody::Whole(bytes) => {
+            if bytes.len() > MAX_REPLAY_BYTES {
+                return Err(PROTOCOL_INVALID.into());
+            }
+            Ok(bytes)
+        }
+        RequestBody::Streaming(incoming) => Limited::new(incoming, MAX_REPLAY_BYTES)
+            .collect()
+            .await
+            .map_err(|_| PROTOCOL_INVALID.into())
+            .map(|c| c.to_bytes()),
+        RequestBody::Prefixed { prefix, rest } => {
+            let mut assembled = Vec::new();
+            for chunk in prefix {
+                if assembled.len().saturating_add(chunk.len()) > MAX_REPLAY_BYTES {
+                    return Err(PROTOCOL_INVALID.into());
+                }
+                assembled.extend_from_slice(&chunk);
+            }
+            let remaining = MAX_REPLAY_BYTES.saturating_sub(assembled.len());
+            let tail = Limited::new(rest, remaining)
+                .collect()
+                .await
+                .map_err(|_| PROTOCOL_INVALID)?
+                .to_bytes();
+            assembled.extend_from_slice(&tail);
+            Ok(Bytes::from(assembled))
+        }
+    }
 }
 
 fn build_client(roots: RootCertStore) -> Outcome<UpstreamClient> {
@@ -246,6 +348,7 @@ fn log_hook_modify(exchange_id: &str, decision: &HookDecision) {
         "headers_append_count": decision.headers_append.len(),
         "headers_unset_count": decision.headers_unset.len(),
         "upstream_changed": decision.upstream_override.is_some(),
+        "body_changed": decision.replace_body.is_some(),
     }));
 }
 
@@ -362,10 +465,34 @@ impl ModelService {
 
         let binding = permit.binding().clone();
         let base_upstream_url = format!("{}{}", permit.upstream().origin, permit.upstream().base_path);
+        let original_content_encoding = head
+            .headers
+            .get(header::CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
 
         // Pre-request hook evaluation (no-op when no daemon endpoint is configured).
+        // Zero-buffer fast path: only buffer `Incoming` when an active hook asks for the body
+        // (either already cached from startup/previous decision or signaled live via `needBody`).
+        let mut body = body;
+        let mut pre_hook_body: Option<Bytes> = None;
         let decision = if self.hooks.is_enabled() {
-            match self
+            let mut body_included = false;
+            let mut body_b64: Option<String> = None;
+            let mut body_omitted_reason: Option<&'static str> = None;
+            if self.hooks.should_include_request_body() {
+                body_included = true;
+                let max_bytes = self.hooks.request_max_body_bytes();
+                let (next_body, buffered, omitted) = buffer_body_for_hooks(body, max_bytes).await?;
+                body = next_body;
+                if let Some(bytes) = buffered {
+                    body_b64 = Some(BASE64.encode(&bytes));
+                    pre_hook_body = Some(bytes);
+                }
+                body_omitted_reason = omitted;
+            }
+
+            let eval_result = self
                 .hooks
                 .evaluate(&Question {
                     binding: &binding,
@@ -381,9 +508,53 @@ impl ModelService {
                     retry_attempt: 0,
                     upstream_status: None,
                     retry_token: None,
+                    body_included,
+                    body_base64: body_b64.as_deref(),
+                    content_encoding: body_included
+                        .then_some(original_content_encoding.as_deref())
+                        .flatten(),
+                    body_omitted_reason,
                 })
-                .await
-            {
+                .await;
+
+            // Live hot-enable upgrade: if a body hook was enabled after the last decision,
+            // core replies `{ needBody: true, requestMaxBodyBytes }` without running body hooks.
+            // Buffer the still-unconsumed body once and re-evaluate cleanly.
+            let eval_result = match eval_result {
+                Ok(initial) if initial.allow && initial.need_body && !body_included => {
+                    let max_bytes = initial
+                        .request_max_body_bytes
+                        .unwrap_or_else(|| self.hooks.request_max_body_bytes());
+                    let (next_body, buffered, omitted) = buffer_body_for_hooks(body, max_bytes).await?;
+                    body = next_body;
+                    let second_b64 = buffered.as_ref().map(|bytes| BASE64.encode(bytes));
+                    pre_hook_body = buffered;
+                    self.hooks
+                        .evaluate(&Question {
+                            binding: &binding,
+                            binding_id: permit.binding_id(),
+                            exchange_id: &exchange_id,
+                            method: head.method.as_str(),
+                            path: stream_path,
+                            query: &scrubbed_query,
+                            upstream_url: &base_upstream_url,
+                            upstream_host: permit.upstream().host(),
+                            headers: &scrubbed_headers,
+                            trace_id: &log_id,
+                            retry_attempt: 0,
+                            upstream_status: None,
+                            retry_token: None,
+                            body_included: true,
+                            body_base64: second_b64.as_deref(),
+                            content_encoding: original_content_encoding.as_deref(),
+                            body_omitted_reason: omitted,
+                        })
+                        .await
+                }
+                other => other,
+            };
+
+            match eval_result {
                 Ok(d) => d,
                 Err(_) => {
                     if self.hooks.should_fail_closed_request(&binding) {
@@ -392,11 +563,16 @@ impl ModelService {
                             "stage": "request",
                             "exchange_id": exchange_id,
                         }));
+                        exchange_guard.mark_started();
                         exchange.emit_start(&StartHead {
                             method: head.method.as_str(),
                             path: stream_path,
                             query: &target.query,
                             headers: &head.headers,
+                            step: None,
+                            hook_changes: &[],
+                            before_headers: None,
+                            before_body: None,
                         });
                         exchange.finish(false, Some(503), Some("hook_failed"));
                         return Err(UNAVAILABLE.into());
@@ -415,23 +591,59 @@ impl ModelService {
 
         self.stream
             .add_redactions(&decision.redact_headers, &decision.redact_query_params);
+        // Recompute scrubbed pre-hook headers/query AFTER registering any dynamic
+        // redactions returned by this request's hooks so custom headers never leak
+        // into `beforeHeaders` on the very first request after proxy startup.
+        let scrubbed_headers = self.stream.scrub_headers(&head.headers);
+        let scrubbed_query = self.stream.scrub_query(&target.query);
 
         if !decision.allow {
             let (code, response) = decision.stop_response();
             log_hook_stop("request", &exchange_id, code, decision.actor.as_deref());
+            exchange_guard.mark_started();
             exchange.emit_start(&StartHead {
                 method: head.method.as_str(),
                 path: stream_path,
                 query: &target.query,
                 headers: &head.headers,
+                step: decision.step.as_ref(),
+                hook_changes: &decision.hook_changes,
+                before_headers: Some(&scrubbed_headers),
+                before_body: pre_hook_body.as_deref(),
             });
             exchange.finish(false, Some(code), Some("stopped_by_hook"));
             return Ok(response);
         }
         log_hook_modify(&exchange_id, &decision);
 
+        let mut base_headers = base_headers;
+        let replaced_len = decision.replace_body.as_ref().map(Vec::len);
+        let body_replaced = replaced_len.is_some();
+        if let Some(replacement) = decision.replace_body.as_ref() {
+            body = RequestBody::Whole(Bytes::copy_from_slice(replacement));
+            if head.method != Method::GET && head.method != Method::HEAD {
+                base_headers.remove(header::TRANSFER_ENCODING);
+                base_headers.insert(header::CONTENT_LENGTH, replacement.len().into());
+            }
+            if let Some(ref encoding) = decision.replace_content_encoding {
+                let value = HeaderValue::from_str(encoding).map_err(|_| PROTOCOL_INVALID)?;
+                base_headers.insert(header::CONTENT_ENCODING, value);
+            } else if decision.clear_content_encoding {
+                base_headers.remove(header::CONTENT_ENCODING);
+            }
+        }
+
         let mut attempt_headers = base_headers.clone();
         decision.apply(&mut attempt_headers)?;
+        // Re-stamp Content-Length and strip Transfer-Encoding AFTER hook header
+        // mutations so a body replacement always sends consistent framing.
+        if let Some(len) = replaced_len
+            && head.method != Method::GET
+            && head.method != Method::HEAD
+        {
+            attempt_headers.remove(header::TRANSFER_ENCODING);
+            attempt_headers.insert(header::CONTENT_LENGTH, len.into());
+        }
         let attempt_upstream = decision.upstream_override.as_ref().unwrap_or(permit.upstream());
         let attempt_uri = build_upstream_uri(attempt_upstream, permit.downstream_path(), &target.query)?;
         attempt_headers.insert(
@@ -439,31 +651,38 @@ impl ModelService {
             HeaderValue::from_str(attempt_upstream.host()).map_err(|_| PROTOCOL_INVALID)?,
         );
 
+        let audit_before_headers = (!decision.hook_changes.is_empty()).then_some(scrubbed_headers.as_slice());
+        let audit_before_body = if body_replaced || !decision.hook_changes.is_empty() {
+            pre_hook_body.as_deref()
+        } else {
+            None
+        };
+
         // Emit `start` AFTER pre-request hooks so readers see post-hook headers
-        // with all login headers and secret query parameters stripped.
+        // with all login headers and secret query parameters stripped, plus step
+        // stamp and request hook audit when a hook modified the request.
+        exchange_guard.mark_started();
         exchange.emit_start(&StartHead {
             method: head.method.as_str(),
             path: stream_path,
             query: &target.query,
             headers: &attempt_headers,
+            step: decision.step.as_ref(),
+            hook_changes: &decision.hook_changes,
+            before_headers: audit_before_headers,
+            before_body: audit_before_body,
         });
 
         let mut retry_count = 0u32;
         let mut inspect_response = decision.inspect_response;
         let answer = if !decision.retry_on_statuses.is_empty() {
-            // Buffer request body so a single hook-requested retry can replay exact bytes.
-            let replay_bytes = match body {
-                RequestBody::Whole(bytes) => bytes,
-                RequestBody::Streaming(incoming) => Limited::new(incoming, MAX_REPLAY_BYTES)
-                    .collect()
-                    .await
-                    .map_err(|_| PROTOCOL_INVALID)?
-                    .to_bytes(),
-            };
+            // Buffer request body so a single hook-requested retry can replay exact post-hook bytes.
+            let replay_bytes = collect_replay_bytes(body).await?;
             if head.method != Method::GET && head.method != Method::HEAD {
+                attempt_headers.remove(header::TRANSFER_ENCODING);
                 attempt_headers.insert(header::CONTENT_LENGTH, replay_bytes.len().into());
             }
-            exchange.emit_request_piece(&replay_bytes);
+            emit_chunked_request_pieces(&exchange, &replay_bytes);
             let mut send_ctx = SendContext {
                 permit: &permit,
                 exchange_stop: &mut exchange_stop,
@@ -500,6 +719,10 @@ impl ModelService {
                         retry_attempt: 1,
                         upstream_status: Some(first_status),
                         retry_token: decision.retry_token.as_deref(),
+                        body_included: true,
+                        body_base64: None,
+                        content_encoding: None,
+                        body_omitted_reason: None,
                     })
                     .await
                 {
@@ -553,10 +776,13 @@ impl ModelService {
         } else {
             let outgoing_body = match body {
                 RequestBody::Whole(bytes) => {
-                    exchange.emit_request_piece(&bytes);
+                    emit_chunked_request_pieces(&exchange, &bytes);
                     whole(bytes)
                 }
                 RequestBody::Streaming(incoming) => Sent::new(incoming, exchange.clone()).boxed_unsync(),
+                RequestBody::Prefixed { prefix, rest } => {
+                    Sent::with_prefix(prefix, rest, exchange.clone()).boxed_unsync()
+                }
             };
             let mut send_ctx = SendContext {
                 permit: &permit,
@@ -716,7 +942,11 @@ impl ModelService {
         let (body, payload_digest) = if method == Method::GET || method == Method::HEAD {
             (RequestBody::Whole(Bytes::new()), digest(b""))
         } else if self.state.needs_payload_digest(&target.token) {
-            let bytes = body.collect().await.map_err(|_| PROTOCOL_INVALID)?.to_bytes();
+            let bytes = Limited::new(body, MAX_REPLAY_BYTES)
+                .collect()
+                .await
+                .map_err(|_| PROTOCOL_INVALID)?
+                .to_bytes();
             let payload_digest = digest(&bytes);
             (RequestBody::Whole(bytes), payload_digest)
         } else {
@@ -727,7 +957,9 @@ impl ModelService {
         let length = match &body {
             _ if method == Method::GET || method == Method::HEAD => None,
             RequestBody::Whole(bytes) => Some(bytes.len().into()),
-            RequestBody::Streaming(_) => received.get(header::CONTENT_LENGTH).cloned(),
+            RequestBody::Streaming(_) | RequestBody::Prefixed { .. } => {
+                received.get(header::CONTENT_LENGTH).cloned()
+            }
         };
         if let Some(length) = length {
             headers.insert(header::CONTENT_LENGTH, length);

@@ -12,8 +12,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 const VERSION: i64 = 1;
 const MAX_ENDPOINT_BYTES: u64 = 16 * 1024;
-const MAX_REPLY_BYTES: usize = 8 * 1024 * 1024;
-const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
+const MAX_REPLY_BYTES: usize = 24 * 1024 * 1024;
+const MAX_FRAME_BYTES: usize = 24 * 1024 * 1024;
 
 /// Why a call came to nothing. It holds no text of the daemon: a plugin's
 /// message may quote anything, and this ends up in logs.
