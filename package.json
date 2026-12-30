@@ -27,7 +27,10 @@
     "./hermes-executor": { "types": "./src/hermes-executor.d.mts", "default": "./src/hermes-executor.mjs" },
     "./pi-executor": { "types": "./src/pi-executor.d.mts", "default": "./src/pi-executor.mjs" }
   },
-  "bin": { "nexus-proxy": "bin/nexus-proxy.mjs" },
+  "bin": { "nexus-proxy": "bin/nexus-proxy" },
   "files": ["bin", "src", "schemas/control", "docs", "fixtures/control-vectors.json"],
-  "scripts": { "test": "node --test --test-concurrency=1 --test-timeout=10000 test/*.test.mjs" }
+  "scripts": {
+    "test": "node --test --test-concurrency=1 --test-timeout=10000 test/*.test.mjs",
+    "stage:native": "node scripts/stage-package.mjs"
+  }
 }

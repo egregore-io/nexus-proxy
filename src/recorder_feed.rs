@@ -18,7 +18,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use hyper::HeaderMap;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -30,6 +32,7 @@ use tokio::sync::{Notify, mpsc, watch};
 use crate::clock::wall_ms;
 use crate::hooks::HookChange;
 use crate::log;
+#[cfg(unix)]
 use crate::private_files::check_private_directory;
 use crate::refusal::{Outcome, UNAVAILABLE};
 use crate::stream::RawStream;
@@ -462,6 +465,7 @@ fn scan_segment(id: u64, path: &Path) -> io::Result<Option<SegmentMeta>> {
     }))
 }
 
+#[allow(clippy::type_complexity)]
 fn read_segment_records_after(
     path: &Path,
     after_seq: u64,
@@ -621,6 +625,8 @@ fn available_disk_bytes(path: &Path) -> Option<u64> {
     if rc != 0 {
         return None;
     }
+    // Use `#[allow(clippy::unnecessary_cast)]` so both 64-bit Linux and 32-bit `fsblkcnt_t` macOS compile cleanly.
+    #[allow(clippy::unnecessary_cast)]
     Some((stat.f_bavail as u64).saturating_mul(stat.f_frsize as u64))
 }
 
@@ -658,7 +664,9 @@ struct FeedInner {
     queued_bytes: Arc<AtomicUsize>,
     dropped_records: Arc<AtomicU64>,
     overflow_warned: Arc<AtomicBool>,
+    #[allow(dead_code)]
     spool: Arc<Mutex<SpoolIndex>>,
+    #[allow(dead_code)]
     notify: Arc<Notify>,
     stream: RawStream,
 }
@@ -795,7 +803,7 @@ impl RecorderFeed {
     }
 
     /// Snapshot of current spool counters (used by tests and diagnostics).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn stats(&self) -> (u64, u64, u64) {
         let Some(inner) = &self.0 else { return (0, 0, 0) };
         let guard = inner.spool.lock().unwrap_or_else(|p| p.into_inner());
@@ -827,7 +835,9 @@ async fn run_spool_writer(
     queued_bytes: Arc<AtomicUsize>,
     dropped_records: Arc<AtomicU64>,
     overflow_warned: Arc<AtomicBool>,
+    #[allow(dead_code)]
     spool: Arc<Mutex<SpoolIndex>>,
+    #[allow(dead_code)]
     notify: Arc<Notify>,
     mut stop_rx: watch::Receiver<bool>,
 ) {
@@ -910,7 +920,9 @@ async fn run_spool_writer(
 fn start_feed_server(
     config: RecorderFeedConfig,
     instance_id: String,
+    #[allow(dead_code)]
     spool: Arc<Mutex<SpoolIndex>>,
+    #[allow(dead_code)]
     notify: Arc<Notify>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Outcome<(tokio::task::JoinHandle<()>, Option<PathBuf>)> {
@@ -961,7 +973,9 @@ fn start_feed_server(
 fn start_feed_server(
     config: RecorderFeedConfig,
     instance_id: String,
+    #[allow(dead_code)]
     spool: Arc<Mutex<SpoolIndex>>,
+    #[allow(dead_code)]
     notify: Arc<Notify>,
     mut stop_rx: watch::Receiver<bool>,
 ) -> Outcome<(tokio::task::JoinHandle<()>, Option<PathBuf>)> {
@@ -1090,7 +1104,9 @@ async fn serve_recorder_conn<S>(
     stream: S,
     expected_token: String,
     instance_id: String,
+    #[allow(dead_code)]
     spool: Arc<Mutex<SpoolIndex>>,
+    #[allow(dead_code)]
     notify: Arc<Notify>,
     mut stop_rx: watch::Receiver<bool>,
 ) where
@@ -1140,28 +1156,23 @@ async fn serve_recorder_conn<S>(
     let (conn_closed_tx, mut conn_closed_rx) = watch::channel(false);
     let spool_ack = Arc::clone(&spool);
     let ack_task = tokio::spawn(async move {
-        loop {
-            match read_frame(&mut reader).await {
-                Ok(bytes) => {
-                    if let Ok(msg) = serde_json::from_slice::<Value>(&bytes)
-                        && let Some(ack_seq) = msg["ack"].as_u64()
-                    {
-                        let spool_io = Arc::clone(&spool_ack);
-                        // Blocking ack persistence; task panic/cancel only happens on runtime teardown.
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let mut guard = spool_io.lock().unwrap_or_else(|p| p.into_inner());
-                            if let Err(err) = guard.acknowledge(ack_seq) {
-                                log::record(json!({
-                                    "event": "proxy.recorder_spool.ack_failed",
-                                    "ack_seq": ack_seq,
-                                    "error": err.to_string(),
-                                }));
-                            }
-                        })
-                        .await;
+        while let Ok(bytes) = read_frame(&mut reader).await {
+            if let Ok(msg) = serde_json::from_slice::<Value>(&bytes)
+                && let Some(ack_seq) = msg["ack"].as_u64()
+            {
+                let spool_io = Arc::clone(&spool_ack);
+                // Blocking ack persistence; task panic/cancel only happens on runtime teardown.
+                let _ = tokio::task::spawn_blocking(move || {
+                    let mut guard = spool_io.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Err(err) = guard.acknowledge(ack_seq) {
+                        log::record(json!({
+                            "event": "proxy.recorder_spool.ack_failed",
+                            "ack_seq": ack_seq,
+                            "error": err.to_string(),
+                        }));
                     }
-                }
-                Err(_) => break,
+                })
+                .await;
             }
         }
         conn_closed_tx.send_replace(true);

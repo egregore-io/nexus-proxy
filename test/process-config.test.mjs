@@ -46,7 +46,7 @@ test("configuration refuses unknown fields, unsupported transports, zero/fallbac
   }
 });
 
-test("private config, manifest and key reject symlinks and public permissions without changing link targets", async t => {
+test("private config, manifest and key reject symlinks and public permissions without changing link targets", { skip: process.platform === "win32" && "POSIX chmod 0644/symlink check is Unix-only" }, async t => {
   const f = await processFixture(t);
   for (const path of [f.path, f.configuration.manifestPath, f.configuration.controlKeyPath]) {
     const original = readFileSync(path);

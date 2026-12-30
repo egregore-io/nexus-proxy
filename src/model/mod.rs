@@ -415,12 +415,12 @@ impl ModelService {
         Self::with_roots_and_recorder(state, events, stream, hooks, recorder, trusted_roots())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn with_hooks(state: ControlState, events: Events, stream: RawStream, hooks: Hooks) -> Outcome<Arc<Self>> {
         Self::with_hooks_and_recorder(state, events, stream, hooks, RecorderFeed::disabled())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn with_roots(
         state: ControlState,
         events: Events,
@@ -862,6 +862,19 @@ impl ModelService {
                     HeaderValue::from_str(retry_upstream.host()).map_err(|_| PROTOCOL_INVALID)?,
                 );
                 retry_count = 1;
+                if first_status == 401 {
+                    self.events.emit(json!({
+                        "kind": "credential_retry_after_401",
+                        "lane": "analytics",
+                        "agentId": binding["agentId"],
+                        "sessionId": binding["sessionId"],
+                        "bindingId": permit.binding_id(),
+                        "traceId": log_id,
+                        "status": first_status,
+                        "retryCount": 1,
+                        "ts": wall_ms(),
+                    }));
+                }
                 exchange_guard.set_attempt(1);
                 send_ctx.attempt = 1;
                 recorder.record_request_start(&RecordRequestHead {

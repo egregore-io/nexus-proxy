@@ -129,6 +129,7 @@ pub fn scrub_headers_with(headers: &HeaderMap, extra_headers: &[String]) -> Vec<
 }
 
 /// Strip credentials, cookies, and unknown key-like headers using the baseline policy.
+#[allow(dead_code)]
 pub fn scrub_headers(headers: &HeaderMap) -> Vec<(String, String)> {
     scrub_headers_with(headers, &[])
 }

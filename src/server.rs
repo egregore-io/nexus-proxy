@@ -221,11 +221,12 @@ fn start_parent_stdin_watcher(defer_model: bool, watch_eof: bool) -> ParentStdin
                 match reader.read_line(&mut line) {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        if open_tx.is_some() && is_open_model_command(&line) {
-                            if let Some(tx) = open_tx.take() {
-                                // Receiver may already be dropped during shutdown.
-                                let _ = tx.send(());
-                            }
+                        if open_tx.is_some()
+                            && is_open_model_command(&line)
+                            && let Some(tx) = open_tx.take()
+                        {
+                            // Receiver may already be dropped during shutdown.
+                            let _ = tx.send(());
                         }
                     }
                 }

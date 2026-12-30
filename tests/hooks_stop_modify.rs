@@ -81,14 +81,14 @@ mod hooks_e2e {
             assert!(status.success(), "openssl failed for {args:?}");
         };
         run(&[
-            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
             "-keyout", ca_key.to_str().unwrap(), "-out", ca.to_str().unwrap(),
             "-days", "1", "-sha256", "-subj", "/CN=Disposable Hook Test CA",
             "-addext", "basicConstraints=critical,CA:TRUE",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign",
         ]);
         run(&[
-            "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "req", "-new", "-newkey", "rsa:2048", "-nodes",
             "-keyout", leaf_key.to_str().unwrap(), "-out", csr.to_str().unwrap(),
             "-subj", "/CN=127.0.0.1", "-sha256",
         ]);
@@ -187,6 +187,7 @@ mod hooks_e2e {
         format!("{ts}.{mac_hex}")
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn control_call(
         port: u16,
         key: &[u8; 32],
@@ -277,7 +278,16 @@ mod hooks_e2e {
         let mut reader = BufReader::new(stream);
         let (status, headers) = read_http_head(&mut reader).await;
         let mut out = Vec::new();
-        reader.read_to_end(&mut out).await.unwrap();
+        if let Some(len) = headers
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+            .and_then(|(_, v)| v.parse::<usize>().ok())
+        {
+            out.resize(len, 0);
+            reader.read_exact(&mut out).await.unwrap();
+        } else {
+            reader.read_to_end(&mut out).await.unwrap();
+        }
         (status, headers, out)
     }
 
