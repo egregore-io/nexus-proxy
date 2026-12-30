@@ -551,6 +551,11 @@ mod rules {
         Some(TokenInfo { _buf: buf, sid })
     }
 
+    pub fn owner_only_sddl() -> Option<String> {
+        let user = current_token_sid(TokenUser)?;
+        let sid_str = sid_to_string(user.sid)?;
+        Some(format!("O:{sid_str}D:P(A;;FA;;;{sid_str})"))
+    }
     fn owner_only_sd(is_dir: bool) -> Option<LocalMem> {
         let user = current_token_sid(TokenUser)?;
         let sid_str = sid_to_string(user.sid)?;
@@ -1255,7 +1260,7 @@ mod rules {
 
 pub use rules::{check_optional_private_file, check_private_file, file_identity, open, path_identity};
 #[cfg(windows)]
-pub use rules::{create_private_dir_all, open_private_append, open_private_write, replace_file};
+pub use rules::{create_private_dir_all, open_private_append, open_private_write, owner_only_sddl, replace_file};
 
 /// A folder only the user can change, reached by a path nobody else can redirect.
 pub fn check_private_directory(path: &Path) -> Outcome<Metadata> {

@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::control_auth::{ControlKey, digest, wipe};
 use crate::private_files::{read_private_file, resolved_directory};
 use crate::protocol::{is_digest, is_opaque_id, validate_manifest};
+use crate::recorder_feed::{RecorderFeedConfig, RecorderTransport};
 use crate::refusal::{Outcome, UNAVAILABLE};
 use crate::strict_json;
 
@@ -16,7 +17,7 @@ const REQUIRED: [&str; 7] = [
     "pluginInterface", "grantId", "manifestDigest", "manifestPath", "controlKeyPath", "stateDirectory", "upstreams",
 ];
 /// `rateLimit` is accepted because Nexus may write it. The proxy sets no limits.
-const OPTIONAL: [&str; 2] = ["daemonEndpointPath", "rateLimit"];
+const OPTIONAL: [&str; 3] = ["daemonEndpointPath", "rateLimit", "recorderFeed"];
 
 /// Where the requests of one protocol go.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -74,6 +75,7 @@ pub struct Configuration {
     pub manifest_digest: String,
     pub state_directory: PathBuf,
     pub daemon_endpoint: Option<PathBuf>,
+    pub recorder_feed: Option<RecorderFeedConfig>,
     pub protocols: Vec<String>,
     pub upstreams: BTreeMap<String, Upstream>,
     pub control_port: u16,
@@ -120,6 +122,52 @@ fn read(path: &Path) -> Outcome<Configuration> {
             Some(path)
         }
     };
+    let recorder_feed = match fields.get("recorderFeed") {
+        None | Some(Value::Null) => None,
+        Some(value) => {
+            let map = value.as_object().ok_or(UNAVAILABLE)?;
+            let transport = match map.get("transport").and_then(Value::as_str) {
+                Some("unix") => RecorderTransport::Unix,
+                Some("pipe") => RecorderTransport::Pipe,
+                _ => return Err(UNAVAILABLE),
+            };
+            let address = map
+                .get("address")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.len() <= 4096 && !s.bytes().any(|b| b < 0x20 || b == 0x7f))
+                .ok_or(UNAVAILABLE)?
+                .to_owned();
+            if transport == RecorderTransport::Unix && !Path::new(&address).is_absolute() {
+                return Err(UNAVAILABLE);
+            }
+            let token_path = PathBuf::from(
+                map.get("tokenPath")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty() && s.len() <= 4096)
+                    .ok_or(UNAVAILABLE)?,
+            );
+            if !token_path.is_absolute() {
+                return Err(UNAVAILABLE);
+            }
+            let mut raw_token = read_private_file(&token_path, 256)?;
+            let token = String::from_utf8(raw_token.clone())
+                .map_err(|_| UNAVAILABLE)?
+                .trim()
+                .to_owned();
+            wipe(&mut raw_token);
+            if token.is_empty() {
+                return Err(UNAVAILABLE);
+            }
+            let max_spool = map.get("maxSpoolBytes").and_then(Value::as_u64);
+            Some(RecorderFeedConfig {
+                transport,
+                address,
+                token,
+                max_spool_bytes: RecorderFeedConfig::effective_max_spool_bytes(max_spool),
+                low_disk_warn_bytes: RecorderFeedConfig::effective_low_disk_warn_bytes(),
+            })
+        }
+    };
     let manifest = read_json(Path::new(text("manifestPath")?), Some(text("manifestDigest")?))?;
     validate_manifest(&manifest)?;
     // Control over a Unix socket is part of the contract but was never offered.
@@ -152,6 +200,7 @@ fn read(path: &Path) -> Outcome<Configuration> {
         manifest_digest: text("manifestDigest")?.into(),
         state_directory: resolved_directory(text("stateDirectory")?)?,
         daemon_endpoint,
+        recorder_feed,
         protocols,
         upstreams,
         control_port,

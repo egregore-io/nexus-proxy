@@ -15,6 +15,7 @@ mod model;
 mod plugin;
 mod private_files;
 mod protocol;
+mod recorder_feed;
 mod refusal;
 mod server;
 mod single_length;
