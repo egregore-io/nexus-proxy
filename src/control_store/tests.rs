@@ -2,6 +2,7 @@
 //! that wait, records changed after the call, getters, and odd arguments.
 
 use super::*;
+use std::fs;
 use crate::control_auth::digest;
 
 pub struct Folder(pub PathBuf);
