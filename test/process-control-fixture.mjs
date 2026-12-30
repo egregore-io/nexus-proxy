@@ -25,7 +25,7 @@ export function bounded(promise, ms = 3000, what = "operation") {
  */
 export async function proxyChild(fixture, { ca, env = {}, daemon = !fixture.configuration.daemonEndpointPath } = {}) {
   let asked;
-  if (daemon && process.env.NEXUS_PROXY_TEST_PROGRAM) {
+  if (daemon) {
     const home = join(fixture.directory, `nexus-${randomBytes(3).toString("hex")}`); mkdirSync(home, { mode: 0o700 });
     asked = await startDaemon(join(home, "d.sock"), nobodyAttached); asked.announce(join(home, "daemon-ipc-endpoint.json"));
     env = { NEXUS_HOME: home, ...env };
