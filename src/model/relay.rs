@@ -9,7 +9,9 @@ use std::task::{Context, Poll, ready};
 use tokio::sync::{mpsc, watch};
 
 use super::AnyError;
+use crate::clock::wall_ms;
 use crate::control_state::Permit;
+use crate::daemon::events::Events;
 use crate::hooks::{ExchangeSlot, Hooks, ResponseAction, ResponseDecision, ResponsePieceQuestion, HookError};
 use crate::log;
 use crate::recorder_feed::RecorderExchange;
@@ -97,6 +99,48 @@ impl Body for Sent {
     }
 }
 
+/// Merge opaque hook-supplied event metadata onto an event object without overwriting
+/// any canonical proxy-owned field (`kind`, `lane`, `ts`, `agentId`, `sessionId`, etc.).
+pub(super) fn merge_event_meta(
+    mut event: Value,
+    meta: Option<&serde_json::Map<String, Value>>,
+) -> Value {
+    if let (Some(obj), Some(extra)) = (event.as_object_mut(), meta) {
+        for (k, v) in extra {
+            obj.entry(k.clone()).or_insert_with(|| v.clone());
+        }
+    }
+    event
+}
+
+fn emit_mid_stream_error(
+    events: &Events,
+    binding: &Value,
+    binding_id: &str,
+    trace_id: &str,
+    status: u16,
+    bytes_in: u64,
+    event_meta: Option<&serde_json::Map<String, Value>>,
+) {
+    events.emit(merge_event_meta(
+        json!({
+            "kind": "proxy_error",
+            "lane": "delivery",
+            "agentId": binding["agentId"],
+            "sessionId": binding["sessionId"],
+            "bindingId": binding_id,
+            "traceId": trace_id,
+            "status": status,
+            "errorKind": "network",
+            "midStream": true,
+            "streamCloseReason": "upstream_error",
+            "bytesIn": bytes_in,
+            "ts": wall_ms(),
+        }),
+        event_meta,
+    ));
+}
+
 /// An answer on its way to the caller. Dropping it, because the caller went
 /// away or the route or exchange ended, closes the connection to the upstream.
 pub struct Relayed {
@@ -104,6 +148,12 @@ pub struct Relayed {
     stopped: Pin<Box<dyn Future<Output = Option<String>> + Send>>,
     status: u16,
     attempt: u32,
+    bytes_in: u64,
+    events: Events,
+    binding: Value,
+    binding_id: String,
+    trace_id: String,
+    event_meta: Option<serde_json::Map<String, Value>>,
     exchange: ExchangeStream,
     recorder: RecorderExchange,
     _slot: ExchangeSlot,
@@ -129,13 +179,33 @@ impl Relayed {
         permit: Permit,
         status: u16,
         attempt: u32,
+        events: Events,
+        binding: Value,
+        trace_id: String,
+        event_meta: Option<serde_json::Map<String, Value>>,
         exchange: ExchangeStream,
         recorder: RecorderExchange,
         exchange_stop: watch::Receiver<Option<String>>,
         slot: ExchangeSlot,
     ) -> Self {
+        let binding_id = permit.binding_id().to_owned();
         let stopped = Box::pin(wait_stop(permit.stopped(), exchange_stop));
-        Self { stopped, body, status, attempt, exchange, recorder, _slot: slot, _permit: permit }
+        Self {
+            stopped,
+            body,
+            status,
+            attempt,
+            bytes_in: 0,
+            events,
+            binding,
+            binding_id,
+            trace_id,
+            event_meta,
+            exchange,
+            recorder,
+            _slot: slot,
+            _permit: permit,
+        }
     }
 }
 
@@ -168,12 +238,22 @@ impl Body for Relayed {
                     let Some(data) = frame.data_ref() else {
                         continue;
                     };
+                    self.bytes_in = self.bytes_in.saturating_add(data.len() as u64);
                     self.recorder.record_raw_response_piece(self.attempt, data);
                     self.exchange.emit_response_piece(data);
                     return Poll::Ready(Some(Ok(frame)));
                 }
                 // A broken stream ends as an error, so the caller never takes a part for the whole.
                 Some(Err(error)) => {
+                    emit_mid_stream_error(
+                        &self.events,
+                        &self.binding,
+                        &self.binding_id,
+                        &self.trace_id,
+                        self.status,
+                        self.bytes_in,
+                        self.event_meta.as_ref(),
+                    );
                     self.exchange.finish(false, Some(self.status), Some("upstream_error"));
                     self.recorder.finish(self.attempt, false, Some(self.status), Some("upstream_error"));
                     return Poll::Ready(Some(Err(error.into())));
@@ -212,6 +292,7 @@ pub struct ResponseContext {
     pub status: u16,
     pub attempt: u32,
     pub trace_id: String,
+    pub event_meta: Option<serde_json::Map<String, Value>>,
 }
 
 /// Streaming response body whose pieces pass through `plugin.proxy.evaluate_response`.
@@ -424,10 +505,12 @@ async fn pump_inspected(
     mut exchange_stop: watch::Receiver<Option<String>>,
     _slot: ExchangeSlot,
     hooks: Hooks,
+    events: Events,
     ctx: ResponseContext,
 ) {
     let mut held: Vec<u8> = Vec::new();
     let mut seq: u64 = 0;
+    let mut bytes_in: u64 = 0;
 
     loop {
         let next = tokio::select! {
@@ -457,6 +540,7 @@ async fn pump_inspected(
         let (data, eof) = match next {
             Some(Ok(frame)) => match frame.into_data() {
                 Ok(bytes) => {
+                    bytes_in = bytes_in.saturating_add(bytes.len() as u64);
                     // Stage 4: capture raw model bytes BEFORE `proxy.response` hooks run.
                     recorder.record_raw_response_piece(ctx.attempt, &bytes);
                     (bytes, false)
@@ -465,6 +549,15 @@ async fn pump_inspected(
             },
             Some(Err(error)) => {
                 held.clear();
+                emit_mid_stream_error(
+                    &events,
+                    &ctx.binding,
+                    &ctx.binding_id,
+                    &ctx.trace_id,
+                    ctx.status,
+                    bytes_in,
+                    ctx.event_meta.as_ref(),
+                );
                 exchange.finish(false, Some(ctx.status), Some("upstream_error"));
                 recorder.finish(ctx.attempt, false, Some(ctx.status), Some("upstream_error"));
                 send_error(&tx, error.into()).await;
@@ -542,6 +635,7 @@ impl InspectedBody {
         exchange_stop: watch::Receiver<Option<String>>,
         slot: ExchangeSlot,
         hooks: Hooks,
+        events: Events,
         ctx: ResponseContext,
     ) -> Self {
         let status = ctx.status;
@@ -556,6 +650,7 @@ impl InspectedBody {
             exchange_stop,
             slot,
             hooks,
+            events,
             ctx,
         ));
         Self { rx, status, attempt, exchange, recorder, finished: false }
