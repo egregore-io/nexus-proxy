@@ -174,6 +174,30 @@ function parseIsoUnixSec(value) {
   return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
 }
 
+// Keep the period in the 64-character window identity accepted by Nexus.
+// Groups can share a period, so a bare "weekly" cannot identify a pool.
+function quotaWindowLabel(group, bucket) {
+  const label = (...values) => {
+    for (const value of values) {
+      if (typeof value !== "string" || value.length > 256 || /\p{C}/u.test(value)) continue;
+      const text = value.trim().replace(/\s+/gu, " ");
+      if (text) return text;
+    }
+    return null;
+  };
+  const pool = label(group?.name, group?.displayName, group?.display_name,
+    bucket.groupName, bucket.group_name, bucket.pool, group?.groupId, group?.group_id);
+  const period = label(bucket.window);
+  const model = cleanModelId(bucket.modelId ?? bucket.model_id);
+  const scope = pool ?? model;
+  if (!scope || !period || scope === period) {
+    return Array.from(period ?? scope ?? "antigravity").slice(0, 64).join("");
+  }
+  const suffix = Array.from(period).slice(0, 32);
+  const prefix = Array.from(scope).slice(0, 64 - 3 - suffix.length).join("").trimEnd();
+  return `${prefix} · ${suffix.join("")}`;
+}
+
 /**
  * Passively extract quota windows from an Antigravity `retrieveUserQuotaSummary`
  * or `retrieveUserQuota` JSON response (`groups[].buckets[]` or `buckets[]`).
@@ -201,18 +225,9 @@ export function extractAntigravityQuotaSummary(payload) {
     const remAmount = finiteNumber(bucket.remainingAmount ?? bucket.remaining_amount);
     if (remFrac === null && resetAt === null && remAmount === null) continue;
     const clampedFrac = remFrac === null ? null : Math.max(0, Math.min(1, remFrac));
-    const label =
-      String(
-        bucket.window ??
-        bucket.modelId ??
-        bucket.model_id ??
-        group?.groupId ??
-        group?.name ??
-        "antigravity"
-      ).trim() || "antigravity";
     windows.push(
       Object.freeze({
-        window: label,
+        window: quotaWindowLabel(group, bucket),
         usedPercent: clampedFrac === null ? null : Math.round((1 - clampedFrac) * 10000) / 100,
         resetsAtUnixSec: resetAt,
         status: null,

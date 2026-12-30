@@ -113,6 +113,7 @@ test("Antigravity fetchAvailableModels populates contextWindowTokens on usage_ob
           JSON.stringify({
             groups: [
               {
+                groupId: "group-a",
                 name: "Gemini 3 Pro",
                 buckets: [
                   {
@@ -120,6 +121,14 @@ test("Antigravity fetchAvailableModels populates contextWindowTokens on usage_ob
                     remainingFraction: 0.72,
                     resetTime: "2026-12-18T00:00:00Z",
                   },
+                  { window: "weekly", remainingFraction: 0.6 },
+                ],
+              },
+              {
+                name: "Claude and GPT",
+                buckets: [
+                  { window: "weekly", remainingFraction: 0.4 },
+                  { window: "5h", remainingFraction: 0.2 },
                 ],
               },
             ],
@@ -186,9 +195,12 @@ test("Antigravity fetchAvailableModels populates contextWindowTokens on usage_ob
   const quotaEv = events.find((e) => e.kind === "quota_observed");
   assert.ok(quotaEv, "expected quota_observed from retrieveUserQuotaSummary");
   assert.equal(quotaEv.accountRef, "acc_agy_quota");
-  assert.equal(quotaEv.windows.length, 1);
-  assert.equal(quotaEv.windows[0].window, "5h");
-  assert.equal(quotaEv.windows[0].usedPercent, 28);
+  assert.deepEqual(quotaEv.windows.map((w) => [w.window, w.usedPercent]), [
+    ["Gemini 3 Pro · 5h", 28],
+    ["Gemini 3 Pro · weekly", 40],
+    ["Claude and GPT · weekly", 60],
+    ["Claude and GPT · 5h", 80],
+  ]);
 
   const usageEv = events.find((e) => e.kind === "usage_observed");
   assert.ok(usageEv, "expected usage_observed from generateContent");
