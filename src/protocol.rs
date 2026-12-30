@@ -331,7 +331,10 @@ pub fn validate_proof(value: &Value) -> Outcome<()> {
 pub fn validate_request(operation: &str, value: &Value) -> Outcome<()> {
     let Some(map) = obj(value) else { return Err(PROTOCOL_INVALID) };
     let ok = match operation {
-        "health" => map.is_empty(),
+        "health" => {
+            exact_keys(map, &[], &["includeCapabilities"])
+                && map.get("includeCapabilities").is_none_or(Value::is_boolean)
+        }
         "launch" => {
             let required = [
                 "binding", "routeToken", "ownershipRevision", "leaseExpiresAtMs", "nativeInstanceDigest",

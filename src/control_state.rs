@@ -501,7 +501,10 @@ impl ControlState {
                     "instanceId": self.0.instance_id,
                     "protocols": self.0.protocols,
                 });
-                if let Some((raw_stream, body_hooks)) = self.0.capabilities {
+                let wants_caps = payload.get("includeCapabilities") == Some(&Value::Bool(true));
+                if wants_caps
+                    && let Some((raw_stream, body_hooks)) = self.0.capabilities
+                {
                     body["capabilities"] = json!({
                         "rawStream": raw_stream,
                         "bodyHooks": body_hooks,

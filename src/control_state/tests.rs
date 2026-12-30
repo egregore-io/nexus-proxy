@@ -175,6 +175,19 @@ async fn health_reports_configured_capabilities_when_present() {
             "pluginInterface": 1,
             "instanceId": NEXT_INSTANCE,
             "protocols": ["alpha.wire"],
+        })
+    );
+
+    let reply_false = state.execute("health", &json!({"includeCapabilities": false}), 1).await.unwrap();
+    assert_eq!(reply_false, reply);
+
+    let reply_caps = state.execute("health", &json!({"includeCapabilities": true}), 1).await.unwrap();
+    assert_eq!(
+        reply_caps,
+        json!({
+            "pluginInterface": 1,
+            "instanceId": NEXT_INSTANCE,
+            "protocols": ["alpha.wire"],
             "capabilities": { "rawStream": true, "bodyHooks": false },
         })
     );

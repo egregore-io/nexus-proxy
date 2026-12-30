@@ -279,6 +279,11 @@ fn unknown_operations_and_wrong_types_are_refused_with_the_same_word() {
 
 #[test]
 fn health_response_validates_optional_capabilities() {
+    assert_eq!(validate_request("health", &json!({})), GOOD);
+    assert_eq!(validate_request("health", &json!({"includeCapabilities": true})), GOOD);
+    assert_eq!(validate_request("health", &json!({"includeCapabilities": false})), GOOD);
+    assert_eq!(validate_request("health", &json!({"includeCapabilities": "yes"})), BAD);
+    assert_eq!(validate_request("health", &json!({"extra": true})), BAD);
     assert_eq!(validate_response("health", &response("health")), GOOD);
     assert_eq!(
         validate_response(
