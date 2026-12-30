@@ -149,6 +149,7 @@ export function createDaemonEventForwarder({
   retryMs = DEFAULT_RETRY_MS,
   autoStart = true,
   sendFrame = sendFrameOnce,
+  pluginToken = (process.env.NEXUS_PLUGIN_DB_TOKEN || "").trim(),
 } = {}) {
   const hasEndpoint = endpointPath !== undefined;
   const hasDirect = socketPath !== undefined || token !== undefined;
@@ -335,6 +336,7 @@ export function createDaemonEventForwarder({
           const traceId = typeof next.event?.traceId === "string" && next.event.traceId.startsWith("tr_")
             ? next.event.traceId
             : null;
+          const params = pluginToken ? { ...next.event, pluginToken } : next.event;
           const frame = encodeDaemonIpcFrame({
             version: PROTOCOL_VERSION,
             token: target.token,
@@ -343,7 +345,7 @@ export function createDaemonEventForwarder({
             call: {
               mode: "query",
               method: "proxy.event",
-              params: next.event,
+              params,
             },
           });
           await sendFrame(target.socketPath, frame, timeoutMs);

@@ -380,8 +380,23 @@ impl Events {
     }
 }
 
+fn plugin_token_from_env() -> Option<String> {
+    std::env::var("NEXUS_PLUGIN_DB_TOKEN")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+}
+
+fn with_plugin_token(mut event: Value, token: Option<&str>) -> Value {
+    if let (Some(tok), Some(obj)) = (token.filter(|s| !s.is_empty()), event.as_object_mut()) {
+        obj.insert("pluginToken".to_string(), Value::String(tok.to_string()));
+    }
+    event
+}
+
 async fn send_all(shared: Arc<Shared>, endpoint_file: PathBuf) {
     let mut retry = FIRST_RETRY;
+    let plugin_token = plugin_token_from_env();
     loop {
         // Only behind when writing has failed before.
         shared.save();
@@ -397,7 +412,8 @@ async fn send_all(shared: Arc<Shared>, endpoint_file: PathBuf) {
             None => format!("proxy_ev_{serial}"),
         };
         let limit = if lane == Lane::Preview { PREVIEW_LIMIT } else { ANSWER_LIMIT };
-        let error = match call(&endpoint_file, request_id, operator(), "proxy.event", event.clone(), limit).await {
+        let params = with_plugin_token(event.clone(), plugin_token.as_deref());
+        let error = match call(&endpoint_file, request_id, operator(), "proxy.event", params, limit).await {
             // Late live text is of no use to anyone.
             _ if lane == Lane::Preview => continue,
             Ok(answer) if answer["accepted"] == true => {
@@ -575,5 +591,18 @@ mod tests {
         assert_eq!(waiting(Lane::Recording), 1, "a recording is kept");
         let saved = std::fs::read_to_string(folder.0.join("daemon-events.queue.jsonl")).unwrap();
         assert!(saved.contains("rec_1") && !saved.contains("gone"));
+    }
+
+    #[test]
+    fn plugin_token_is_attached_only_on_wire_copy() {
+        let queued = recording("rec_tok");
+        let on_wire = with_plugin_token(queued.clone(), Some("nx_plg_test"));
+        assert_eq!(on_wire["pluginToken"], "nx_plg_test");
+        assert!(queued.get("pluginToken").is_none());
+
+        let unchanged = with_plugin_token(queued.clone(), None);
+        assert!(unchanged.get("pluginToken").is_none());
+        let unchanged_empty = with_plugin_token(queued, Some(""));
+        assert!(unchanged_empty.get("pluginToken").is_none());
     }
 }
