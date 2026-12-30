@@ -383,3 +383,58 @@ test("Codex GET /wham/usage emits quota_observed and GET /v1/models populates co
   assert.ok(!serialized.includes("SECRET-CHATGPT-OAUTH-JWT"));
   assert.ok(!serialized.includes("user@example.com"));
 });
+
+test("working agents share one stale quota refresh per account with the selected Google sign-in", async (t) => {
+  const reads = [];
+  const upstream = createServer((req, res) => {
+    req.resume();
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/v1internal:retrieveUserQuotaSummary") {
+      reads.push(req.headers.authorization);
+      res.end(JSON.stringify({ groups: [{ name: "Gemini", buckets: [{ window: "weekly", remainingFraction: 0.41 }] }] }));
+    } else {
+      res.end(JSON.stringify({ response: { modelVersion: "gemini", candidates: [] } }));
+    }
+  });
+  const origin = await listen(upstream);
+  t.after(() => close(upstream));
+  const events = [];
+  let clock = Date.now();
+  const proxy = createModelServer({
+    now: () => clock,
+    state: {
+      async admitModelRequest(token, digest, options) {
+        const agentId = token[0];
+        const accountRef = agentId === "c" ? "acc_work" : "acc_personal";
+        const permit = await fakeState({ harness: "agy", accountRef, bindingId: token.slice(0, 32) })
+          .admitModelRequest(token, digest, options);
+        const binding = { ...permit.claim().binding, agentId, sessionId: "session_" + agentId };
+        return { ...permit, binding, claim: () => ({ binding }) };
+      },
+    },
+    upstreams: { "google.cloudcode": { origin, basePath: "" } },
+    allowLoopbackHttpForTests: true,
+    proxyRequestEvaluator: async ({ agentId }) => agentId === "c"
+      ? { allow: true, accountRef: "acc_work", headersSet: { Authorization: "Bearer work" } }
+      : { allow: true, accountRef: "acc_personal" },
+    onEvent: event => { if (event.kind === "quota_observed") events.push(event); },
+  });
+  const local = await listen(proxy);
+  t.after(() => close(proxy));
+  const post = (agent, call = "generateContent") => send(local, "POST",
+    `/a/${agent.repeat(64)}/antigravity/v1internal:${call}`,
+    JSON.stringify({ model: "gemini", request: {} }), { authorization: "Bearer personal" });
+  await post("a", "retrieveUserQuotaSummary");
+  await post("c", "retrieveUserQuotaSummary");
+  clock += 600_000;
+  await post("b");
+  assert.deepEqual(reads, ["Bearer personal", "Bearer work"]);
+  clock++;
+  await Promise.all([post("a"), post("b")]);
+  await post("c");
+  await t.waitFor(() => events.length >= 4, { timeout: 2000 });
+  await post("b");
+  assert.deepEqual(reads, ["Bearer personal", "Bearer work", "Bearer personal", "Bearer work"]);
+  assert.deepEqual(events.slice(2).map(e => e.accountRef).sort(), ["acc_personal", "acc_work"]);
+  assert.equal(events[2].windows[0].window, "Gemini · weekly");
+});
