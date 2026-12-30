@@ -15,6 +15,7 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use hyper::HeaderMap;
 use hyper::body::{Body, Bytes, Frame};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -25,6 +26,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit};
 
 use crate::clock::wall_ms;
 use crate::control_auth::random_id;
+use crate::hooks::HookChange;
 use crate::model::AnyError;
 use crate::protocol::is_opaque_id;
 
@@ -35,6 +37,10 @@ pub const STREAM_INSTANCE_HEADER: &str = "x-nexus-stream-instance";
 const DEFAULT_MAX_RECORDS: usize = 4_096;
 const DEFAULT_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PULL_BATCH: usize = 256;
+/// Upper bound on raw pre-hook body bytes inlined as `beforeBodyBase64` inside a
+/// single `start` record so large hook-inspected bodies never exceed the ring or
+/// evict earlier records / `start` / `end`.
+pub const MAX_BEFORE_BODY_AUDIT_BYTES: usize = 256 * 1024;
 
 const BASELINE_SECRET_HEADERS: [&str; 6] = [
     "authorization",
@@ -170,6 +176,10 @@ pub struct StartHead<'a> {
     pub path: &'a str,
     pub query: &'a str,
     pub headers: &'a HeaderMap,
+    pub step: Option<&'a serde_json::Value>,
+    pub hook_changes: &'a [HookChange],
+    pub before_headers: Option<&'a [(String, String)]>,
+    pub before_body: Option<&'a [u8]>,
 }
 
 struct StoredRecord {
@@ -411,8 +421,18 @@ impl ExchangeStream {
         let headers = self.0.stream.scrub_headers(head.headers);
         let query = self.0.stream.scrub_query(head.query);
         let ts = wall_ms();
+        let (before_body_b64, before_body_omitted) = match head.before_body {
+            Some(bytes) if bytes.len() <= MAX_BEFORE_BODY_AUDIT_BYTES => {
+                (Some(BASE64.encode(bytes)), None)
+            }
+            Some(bytes) => {
+                let digest = hex::encode(Sha256::digest(bytes));
+                (None, Some((bytes.len(), digest)))
+            }
+            None => (None, None),
+        };
         self.0.stream.emit_line(|number| {
-            json!({
+            let mut obj = json!({
                 "kind": "start",
                 "number": number,
                 "exchangeId": self.0.exchange_id,
@@ -422,7 +442,26 @@ impl ExchangeStream {
                 "path": head.path,
                 "query": query,
                 "headers": headers,
-            })
+            });
+            if let Some(step) = head.step {
+                obj["step"] = step.clone();
+            }
+            if !head.hook_changes.is_empty() {
+                obj["hookChanges"] = serde_json::Value::Array(
+                    head.hook_changes.iter().map(HookChange::to_json).collect(),
+                );
+            }
+            if let Some(before_headers) = head.before_headers {
+                obj["beforeHeaders"] = json!(before_headers);
+            }
+            if let Some(ref encoded) = before_body_b64 {
+                obj["beforeBodyBase64"] = encoded.clone().into();
+            } else if let Some((byte_len, ref digest)) = before_body_omitted {
+                obj["beforeBodyOmitted"] = true.into();
+                obj["beforeBodyBytes"] = byte_len.into();
+                obj["beforeBodySha256"] = digest.clone().into();
+            }
+            obj
         })
     }
 
@@ -637,7 +676,16 @@ mod tests {
         let stream = RawStream::with_limits(3, 64 * 1024);
         let ex = stream.begin_exchange("ex-1".into(), "bind-1".into());
         let head = HeaderMap::new();
-        ex.emit_start(&StartHead { method: "POST", path: "/v1/run", query: "?x=1", headers: &head });
+        ex.emit_start(&StartHead {
+            method: "POST",
+            path: "/v1/run",
+            query: "?x=1",
+            headers: &head,
+            step: None,
+            hook_changes: &[],
+            before_headers: None,
+            before_body: None,
+        });
         ex.emit_request_piece(b"req-a");
         ex.emit_response_head(200, &head);
         ex.emit_response_piece(b"res-a");
