@@ -108,6 +108,7 @@ struct Shared {
     instance_id: String,
     protocols: Vec<String>,
     upstreams: BTreeMap<String, Upstream>,
+    capabilities: Option<(bool, bool)>,
     clock: Arc<Clock>,
     limits: Limits,
     exchanges: ActiveExchanges,
@@ -376,13 +377,33 @@ impl Drop for Permit {
 }
 
 impl ControlState {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(
         store: ControlStore,
         instance_id: &str,
         protocols: &[String],
         upstreams: BTreeMap<String, Upstream>,
     ) -> Self {
-        Self::with(store, instance_id, protocols, upstreams, Clock::default(), Limits::default())
+        Self::with(store, instance_id, protocols, upstreams, None, Clock::default(), Limits::default())
+    }
+
+    pub fn with_capabilities(
+        store: ControlStore,
+        instance_id: &str,
+        protocols: &[String],
+        upstreams: BTreeMap<String, Upstream>,
+        raw_stream: bool,
+        body_hooks: bool,
+    ) -> Self {
+        Self::with(
+            store,
+            instance_id,
+            protocols,
+            upstreams,
+            Some((raw_stream, body_hooks)),
+            Clock::default(),
+            Limits::default(),
+        )
     }
 
     fn with(
@@ -390,6 +411,7 @@ impl ControlState {
         instance_id: &str,
         protocols: &[String],
         upstreams: BTreeMap<String, Upstream>,
+        capabilities: Option<(bool, bool)>,
         clock: Clock,
         limits: Limits,
     ) -> Self {
@@ -398,6 +420,7 @@ impl ControlState {
             instance_id: instance_id.into(),
             protocols: protocols.to_vec(),
             upstreams,
+            capabilities,
             clock: Arc::clone(&clock),
             limits,
             exchanges: ActiveExchanges::default(),
@@ -472,10 +495,23 @@ impl ControlState {
         let clock = &self.0.clock;
         let now = (clock.elapsed)();
         match operation {
-            "health" => done(
-                json!({"pluginInterface": 1, "instanceId": self.0.instance_id, "protocols": self.0.protocols}),
-                Change::None,
-            ),
+            "health" => {
+                let mut body = json!({
+                    "pluginInterface": 1,
+                    "instanceId": self.0.instance_id,
+                    "protocols": self.0.protocols,
+                });
+                let wants_caps = payload.get("includeCapabilities") == Some(&Value::Bool(true));
+                if wants_caps
+                    && let Some((raw_stream, body_hooks)) = self.0.capabilities
+                {
+                    body["capabilities"] = json!({
+                        "rawStream": raw_stream,
+                        "bodyHooks": body_hooks,
+                    });
+                }
+                done(body, Change::None)
+            }
             "launch" => {
                 let protocol = payload.get("protocol").and_then(Value::as_str).unwrap_or("");
                 let upstream = match payload.get("upstream") {

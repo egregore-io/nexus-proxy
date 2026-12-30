@@ -69,7 +69,7 @@ impl Fixture {
             ("alpha.wire".into(), Upstream::new("https://alpha.example.test", "").unwrap()),
             ("beta.wire".into(), Upstream::new("https://beta.example.test", "/v1").unwrap()),
         ]);
-        ControlState::with(store, id, &["alpha.wire".into(), "beta.wire".into()], upstreams, clock, limits)
+        ControlState::with(store, id, &["alpha.wire".into(), "beta.wire".into()], upstreams, None, clock, limits)
     }
 
     /// The proxy ends and starts again on the same database.
@@ -154,6 +154,43 @@ async fn health_names_this_instance_and_its_protocols() {
     let expected = json!({"pluginInterface": 1, "instanceId": NEXT_INSTANCE, "protocols": ["alpha.wire", "beta.wire"]});
     assert_eq!(f.run("health", json!({})).await, Ok(expected));
     assert_eq!(f.state.read_epoch(), Ok(1));
+}
+
+#[tokio::test]
+async fn health_reports_configured_capabilities_when_present() {
+    let folder = Folder::new();
+    let store = ControlStore::open(&folder.0, &"11".repeat(16), &"22".repeat(32), NEXT_INSTANCE).unwrap();
+    let state = ControlState::with_capabilities(
+        store,
+        NEXT_INSTANCE,
+        &["alpha.wire".to_owned()],
+        BTreeMap::new(),
+        true,
+        false,
+    );
+    let reply = state.execute("health", &json!({}), 1).await.unwrap();
+    assert_eq!(
+        reply,
+        json!({
+            "pluginInterface": 1,
+            "instanceId": NEXT_INSTANCE,
+            "protocols": ["alpha.wire"],
+        })
+    );
+
+    let reply_false = state.execute("health", &json!({"includeCapabilities": false}), 1).await.unwrap();
+    assert_eq!(reply_false, reply);
+
+    let reply_caps = state.execute("health", &json!({"includeCapabilities": true}), 1).await.unwrap();
+    assert_eq!(
+        reply_caps,
+        json!({
+            "pluginInterface": 1,
+            "instanceId": NEXT_INSTANCE,
+            "protocols": ["alpha.wire"],
+            "capabilities": { "rawStream": true, "bodyHooks": false },
+        })
+    );
 }
 
 /// launch reserves a route without granting native admission or storing
