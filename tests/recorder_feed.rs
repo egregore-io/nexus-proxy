@@ -415,10 +415,45 @@ mod recorder_feed_e2e {
             let config_path = dir.join("config.json");
             write_private(&config_path, config.to_string().as_bytes());
 
+            let auth_home = dir.join("auth-home");
+            fs::create_dir_all(&auth_home).unwrap();
+            let auth_sock = auth_home.join("daemon.sock");
+            write_private(
+                &auth_home.join("daemon-ipc-endpoint.json"),
+                json!({ "version": 1, "path": auth_sock, "token": "test-daemon-tok" })
+                    .to_string()
+                    .as_bytes(),
+            );
+            let auth_listener = UnixListener::bind(&auth_sock).unwrap();
+            let _auth_task = tokio::spawn(async move {
+                while let Ok((mut stream, _)) = auth_listener.accept().await {
+                    tokio::spawn(async move {
+                        let Ok(len) = stream.read_u32().await else { return };
+                        let mut buf = vec![0u8; len as usize];
+                        if stream.read_exact(&mut buf).await.is_err() {
+                            return;
+                        }
+                        let req: Value = serde_json::from_slice(&buf).unwrap();
+                        let req_id = req["requestId"].as_str().unwrap_or("");
+                        let reply = serde_json::to_vec(&json!({
+                            "version": 1,
+                            "requestId": req_id,
+                            "result": { "pluginId": "proxy", "prefix": "proxy_" }
+                        }))
+                        .unwrap();
+                        let _ = stream.write_u32(reply.len() as u32).await;
+                        let _ = stream.write_all(&reply).await;
+                        let _ = stream.flush().await;
+                    });
+                }
+            });
+
             let mut child = Command::new(env!("CARGO_BIN_EXE_nexus-proxy"))
                 .args(["--config", config_path.to_str().unwrap()])
                 .env_clear()
                 .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env("NEXUS_HOME", &auth_home)
+                .env("NEXUS_PLUGIN_DB_TOKEN", "test-proxy-tok")
                 .env("NODE_EXTRA_CA_CERTS", ca_path)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())

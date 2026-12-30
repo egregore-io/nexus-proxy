@@ -617,6 +617,7 @@ fn open_private_truncate(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::useless_conversion)]
 fn available_disk_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
