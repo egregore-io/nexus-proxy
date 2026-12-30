@@ -58,12 +58,16 @@ test("proxy entrypoints refuse callers without daemon even when session vars are
   }
 });
 
-test("proxy entrypoints refuse non-operator daemon responses and invalid plugin tokens", async (t) => {
+test("proxy entrypoints refuse non-operator daemon responses, wrong plugin tokens, and invalid plugin tokens", async (t) => {
   const mock = await startMockDaemon(t, (req) => {
-    if (req.call.method === "plugin.db.tables") {
-      return req.call.params.pluginToken === "valid-token"
-        ? { version: 1, requestId: req.requestId, result: { tables: [] } }
-        : { version: 1, requestId: req.requestId, error: { code: -32001, message: "unauthorized" } };
+    if (req.call.method === "plugin.db.whoami") {
+      if (req.call.params.pluginToken === "valid-proxy-token") {
+        return { version: 1, requestId: req.requestId, result: { pluginId: "proxy", prefix: "proxy_" } };
+      }
+      if (req.call.params.pluginToken === "other-plugin-token") {
+        return { version: 1, requestId: req.requestId, result: { pluginId: "accounts", prefix: "accounts_" } };
+      }
+      return { version: 1, requestId: req.requestId, error: { code: -32001, message: "unauthorized" } };
     }
     return {
       version: 1,
@@ -76,22 +80,31 @@ test("proxy entrypoints refuse non-operator daemon responses and invalid plugin 
     assert.notEqual(res.status, 0, `expected agent refusal for ${JSON.stringify(args)}`);
     assert.match(res.stderr, /operator_only/);
   }
+  const wrongPlugin = await runAsync(["on-disable"], cleanEnv(mock.nexusHome, { NEXUS_PLUGIN_DB_TOKEN: "other-plugin-token" }));
+  assert.notEqual(wrongPlugin.status, 0);
+  assert.match(wrongPlugin.stderr, /operator_only/);
+
   const badTok = await runAsync(["on-disable"], cleanEnv(mock.nexusHome, { NEXUS_PLUGIN_DB_TOKEN: "bad-token" }));
   assert.notEqual(badTok.status, 0);
   assert.match(badTok.stderr, /operator_only/);
 
-  const okTok = await runAsync(["on-disable"], cleanEnv(mock.nexusHome, { NEXUS_PLUGIN_DB_TOKEN: "valid-token" }));
+  const okTok = await runAsync(["on-disable"], cleanEnv(mock.nexusHome, { NEXUS_PLUGIN_DB_TOKEN: "valid-proxy-token" }));
   assert.equal(okTok.status, 0, okTok.stderr);
 });
 
-test("proxy entrypoints allow daemon-verified local operator", async (t) => {
+test("proxy entrypoints allow daemon-verified local operator and ignore unrelated env vars", async (t) => {
   const mock = await startMockDaemon(t, (req) => ({
     version: 1,
     requestId: req.requestId,
     result: { agentId: null, sessionId: "local-operator", tier: "admin" },
   }));
   for (const args of [["on-disable"], ["on-remove"]]) {
-    const res = await runAsync(args, cleanEnv(mock.nexusHome));
+    const res = await runAsync(args, cleanEnv(mock.nexusHome, {
+      NEXUS_SESSION_ID: "ignored",
+      NEXUS_AGENT_ID: "ignored",
+      NEXUS_CLIENT_KEY: "ignored",
+      NEXUS_RUNTIME_ID: "ignored",
+    }));
     assert.equal(res.status, 0, res.stderr);
   }
 });

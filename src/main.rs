@@ -26,9 +26,6 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Set inside the session of an agent, which must not run the proxy's commands.
-const AGENT_SESSION: [&str; 4] = ["NEXUS_CLIENT_KEY", "NEXUS_AGENT_ID", "NEXUS_SESSION_ID", "NEXUS_RUNTIME_ID"];
-
 fn failed(code: &str, message: Option<String>) -> ExitCode {
     let mut error = json!({"code": code});
     if let Some(message) = message {
@@ -89,17 +86,21 @@ fn verify_local_caller() -> Result<(), String> {
         .map_err(|_| "unable to initialize daemon IPC check".to_string())?;
     let limit = std::time::Duration::from_secs(5);
     if let Some(token) = plugin_token {
-        runtime
+        let identity = runtime
             .block_on(daemon::call(
                 &endpoint,
                 format!("proxy-chk-{}", std::process::id()),
                 Value::Null,
-                "plugin.db.tables",
+                "plugin.db.whoami",
                 json!({ "pluginToken": token }),
                 limit,
             ))
-            .map(|_| ())
-            .map_err(|err| format!("unable to verify caller with daemon ({err})"))
+            .map_err(|err| format!("unable to verify caller with daemon ({err})"))?;
+        let plugin_id = identity.get("pluginId").and_then(Value::as_str).unwrap_or("");
+        if plugin_id != "proxy" {
+            return Err("plugin token does not match proxy plugin".into());
+        }
+        Ok(())
     } else {
         let whoami = runtime
             .block_on(daemon::call(
@@ -122,12 +123,6 @@ fn verify_local_caller() -> Result<(), String> {
 }
 
 fn main() -> ExitCode {
-    for name in AGENT_SESSION {
-        if std::env::var_os(name).is_some_and(|value| !value.to_string_lossy().trim().is_empty()) {
-            let message = format!("refusing operator-only proxy entrypoint inside agent session ({name} is set)");
-            return failed("operator_only", Some(message));
-        }
-    }
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let first = arguments.first().and_then(|argument| argument.to_str()).unwrap_or_default();
     if matches!((first, arguments.len()), ("--help" | "-h", 1)) {

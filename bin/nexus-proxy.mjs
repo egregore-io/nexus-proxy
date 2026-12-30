@@ -23,12 +23,6 @@ function failOperatorOnly(message) {
   process.exit(1);
 }
 
-for (const envVar of ["NEXUS_CLIENT_KEY", "NEXUS_AGENT_ID", "NEXUS_SESSION_ID", "NEXUS_RUNTIME_ID"]) {
-  if (typeof process.env[envVar] === "string" && process.env[envVar].trim().length > 0) {
-    failOperatorOnly(`refusing operator-only proxy entrypoint inside agent session (${envVar} is set)`);
-  }
-}
-
 function resolveNexusHome() {
   const configured = (process.env.NEXUS_HOME || "").trim();
   if (configured) return configured;
@@ -126,7 +120,7 @@ async function verifyLocalCaller() {
         token: ep.token,
         requestId,
         caller: null,
-        call: { mode: "query", method: "plugin.db.tables", params: { pluginToken } },
+        call: { mode: "query", method: "plugin.db.whoami", params: { pluginToken } },
       }
     : {
         version: PROTOCOL_VERSION,
@@ -153,7 +147,11 @@ async function verifyLocalCaller() {
   if (resp?.version !== PROTOCOL_VERSION || resp?.requestId !== requestId || resp?.error) {
     failOperatorOnly("unable to verify caller with daemon");
   }
-  if (!pluginToken) {
+  if (pluginToken) {
+    if (resp?.result?.pluginId !== "proxy") {
+      failOperatorOnly("plugin token does not match proxy plugin");
+    }
+  } else {
     const result = resp?.result;
     const hasAgentId = result && (result.agentId !== undefined && result.agentId !== null || result.agent_id !== undefined && result.agent_id !== null);
     if (!result || hasAgentId || result.sessionId !== "local-operator" || result.tier !== "admin") {

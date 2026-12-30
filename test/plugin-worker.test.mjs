@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -291,29 +292,35 @@ test("manifest template declares displayName, summary, and operator-only command
   assert.deepEqual(parsed.commands[0].subcommands, []);
 });
 
-test("bin/nexus-proxy.mjs refuses agent-session callers on internal entrypoints", async () => {
+test("bin/nexus-proxy.mjs refuses unverified callers on internal entrypoints even with session env vars set", async () => {
   const { spawnSync } = await import("node:child_process");
-  for (const args of [
-    ["--plugin-worker"],
-    ["--plugin-rpc", "proxy.route_request"],
-    ["on-enable"],
-    ["on-upgrade"],
-    ["on-disable"],
-    ["on-remove"],
-    ["--config", "/tmp/nonexistent.json"],
-  ]) {
-    const res = spawnSync(...proxyProgram(args), {
-      env: {
-        PATH: process.env.PATH || "",
-        HOME: process.env.HOME || "/tmp",
-        NEXUS_SESSION_ID: "s_agent_untrusted",
-        NEXUS_AGENT_ID: "a_agent_untrusted",
-        NEXUS_CLIENT_KEY: "ck_agent_untrusted",
-      },
-      encoding: "utf8",
-    });
-    assert.notEqual(res.status, 0, `agent session must be refused for args=${JSON.stringify(args)}`);
-    assert.match(res.stderr, /operator_only|agent session/);
+  const emptyHome = fs.mkdtempSync(path.join(os.tmpdir(), "nx-prx-empty-"));
+  try {
+    for (const args of [
+      ["--plugin-worker"],
+      ["--plugin-rpc", "proxy.route_request"],
+      ["on-enable"],
+      ["on-upgrade"],
+      ["on-disable"],
+      ["on-remove"],
+      ["--config", "/tmp/nonexistent.json"],
+    ]) {
+      const res = spawnSync(...proxyProgram(args), {
+        env: {
+          PATH: process.env.PATH || "",
+          HOME: process.env.HOME || "/tmp",
+          NEXUS_HOME: emptyHome,
+          NEXUS_SESSION_ID: "s_agent_untrusted",
+          NEXUS_AGENT_ID: "a_agent_untrusted",
+          NEXUS_CLIENT_KEY: "ck_agent_untrusted",
+        },
+        encoding: "utf8",
+      });
+      assert.notEqual(res.status, 0, `unverified caller must be refused for args=${JSON.stringify(args)}`);
+      assert.match(res.stderr, /operator_only/);
+    }
+  } finally {
+    fs.rmSync(emptyHome, { recursive: true, force: true });
   }
 });
 
