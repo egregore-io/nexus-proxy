@@ -7,6 +7,7 @@ pub fn wall_ms() -> i64 {
 }
 
 /// Days since 1970-01-01 of a date in the Gregorian calendar.
+#[allow(dead_code)]
 fn days(year: i64, month: i64, day: i64) -> i64 {
     let year = if month <= 2 { year - 1 } else { year };
     let era = year.div_euclid(400);
@@ -32,6 +33,7 @@ pub fn iso(ms: i64) -> String {
 }
 
 /// Milliseconds since 1970 of an ISO time with a zone, or of a plain date.
+#[allow(dead_code)]
 pub fn parse_iso(text: &str) -> Option<i64> {
     let text = text.trim();
     let number = |range: std::ops::Range<usize>| {
