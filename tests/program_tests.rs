@@ -32,6 +32,12 @@ fn run_cases((file, pattern, count): &Cases, program: &Path) -> bool {
         .env("HOME", env!("CARGO_TARGET_TMPDIR"))
         .env("NEXUS_PROXY_MEASURE", "1")
         .env("NEXUS_PROXY_TEST_PROGRAM", program);
+    #[cfg(windows)]
+    for key in ["SystemRoot", "WINDIR", "USERPROFILE", "TEMP", "TMP", "COMSPEC"] {
+        if let Some(val) = std::env::var_os(key) {
+            node.env(key, val);
+        }
+    }
     let output = node.output().expect("node starts");
     let report = String::from_utf8_lossy(&output.stdout);
     println!("{report}{}", String::from_utf8_lossy(&output.stderr));
