@@ -435,7 +435,9 @@ mod request_body_hooks_e2e {
                     let request_id = req["requestId"].as_str().unwrap().to_owned();
                     let method = req["call"]["method"].as_str().unwrap().to_owned();
                     let params = req["call"]["params"].clone();
-                    let result = if method == "plugin.proxy.evaluate_request" {
+                    let result = if method == "plugin.db.whoami" {
+                        json!({ "pluginId": "proxy", "prefix": "proxy_" })
+                    } else if method == "plugin.proxy.evaluate_request" {
                         handler(params).await
                     } else {
                         json!({})
@@ -496,6 +498,7 @@ mod request_body_hooks_e2e {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("NODE_EXTRA_CA_CERTS", &ca_path)
+            .env("NEXUS_HOME", &dir.0)
             .env("NEXUS_PLUGIN_DB_TOKEN", "fake-proxy-plugin-token")
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());

@@ -37,5 +37,6 @@ export async function startDaemon(path, answer) {
 
 /** Nothing is attached to any agent, and Nexus says so. */
 export const nobodyAttached = ({ method }) => ({
+  whoami: { result: { agentId: null, sessionId: "local-operator", tier: "admin" } },
   "plugin.proxy.evaluate_request": { result: { allow: true, headers: {}, headersSet: {}, headersUnset: [] } },
   "account_binding.get": { result: { bindings: [] } }, "proxy.event": TAKEN })[method] ?? UNKNOWN_METHOD;

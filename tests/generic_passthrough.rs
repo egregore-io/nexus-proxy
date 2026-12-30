@@ -3,38 +3,8 @@
 //! 2. A made-up program with a made-up binary format passes through byte for byte.
 //! 3. Streaming arrives piece by piece in both directions.
 
-#[cfg(unix)]
-use base64::Engine;
-#[cfg(unix)]
-use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
-#[cfg(unix)]
-use hmac::{Hmac, Mac};
-#[cfg(unix)]
-use serde_json::{Value, json};
-#[cfg(unix)]
-use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
-#[cfg(unix)]
-use std::process::{Command, Stdio};
-#[cfg(unix)]
-use std::sync::Arc;
-#[cfg(unix)]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-#[cfg(unix)]
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-#[cfg(unix)]
-use tokio::net::{TcpListener, TcpStream};
-#[cfg(unix)]
-use tokio::sync::Notify;
-#[cfg(unix)]
-use tokio_rustls::TlsAcceptor;
-#[cfg(unix)]
-use tokio_rustls::rustls::ServerConfig;
-#[cfg(unix)]
-use tokio_rustls::rustls::pki_types::pem::PemObject;
-#[cfg(unix)]
-use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 fn rust_files(folder: &Path, out: &mut Vec<PathBuf>) {
     for entry in fs::read_dir(folder).expect("read src dir") {
@@ -71,7 +41,22 @@ fn source_contains_no_program_provider_or_account_names() {
 #[cfg(unix)]
 mod end_to_end {
     use super::*;
+    use base64::Engine;
+    use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
+    use hmac::{Hmac, Mac};
+    use serde_json::{Value, json};
+    use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+    use std::sync::Arc;
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::{TcpListener, TcpStream};
+    use tokio::sync::Notify;
+    use tokio_rustls::TlsAcceptor;
+    use tokio_rustls::rustls::ServerConfig;
+    use tokio_rustls::rustls::pki_types::pem::PemObject;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
     struct TempDir(PathBuf);
 
@@ -442,10 +427,43 @@ mod end_to_end {
         let config_path = temp.0.join("config.json");
         write_private(&config_path, config.as_bytes());
 
+        let auth_sock = temp.0.join("daemon.sock");
+        write_private(
+            &temp.0.join("daemon-ipc-endpoint.json"),
+            json!({ "version": 1, "path": auth_sock, "token": "test-daemon-tok" })
+                .to_string()
+                .as_bytes(),
+        );
+        let auth_listener = tokio::net::UnixListener::bind(&auth_sock).unwrap();
+        let _auth_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = auth_listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(len) = stream.read_u32().await else { return };
+                    let mut buf = vec![0u8; len as usize];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    let req: Value = serde_json::from_slice(&buf).unwrap();
+                    let req_id = req["requestId"].as_str().unwrap_or("");
+                    let reply = serde_json::to_vec(&json!({
+                        "version": 1,
+                        "requestId": req_id,
+                        "result": { "pluginId": "proxy", "prefix": "proxy_" }
+                    }))
+                    .unwrap();
+                    let _ = stream.write_u32(reply.len() as u32).await;
+                    let _ = stream.write_all(&reply).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+
         let mut child = Command::new(env!("CARGO_BIN_EXE_nexus-proxy"))
             .args(["--config", config_path.to_str().unwrap()])
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("NEXUS_HOME", &temp.0)
+            .env("NEXUS_PLUGIN_DB_TOKEN", "test-proxy-tok")
             .env("NODE_EXTRA_CA_CERTS", &ca_path)
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())

@@ -9,6 +9,120 @@ fn free_port() -> u16 {
     listener.local_addr().unwrap().port()
 }
 
+fn spawn_mock_auth_daemon(home: &std::path::Path) -> (std::sync::Arc<std::sync::atomic::AtomicBool>, std::thread::JoinHandle<()>) {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+
+    #[cfg(unix)]
+    let handle = {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixListener;
+        let sock_path = home.join("daemon.sock");
+        let _ = std::fs::remove_file(&sock_path);
+        let listener = UnixListener::bind(&sock_path).expect("bind mock auth daemon");
+        listener.set_nonblocking(true).expect("nonblocking");
+        std::fs::write(
+            home.join("daemon-ipc-endpoint.json"),
+            serde_json::json!({ "version": 1, "path": sock_path, "token": "test-daemon-tok" }).to_string(),
+        )
+        .unwrap();
+        std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).ok();
+                        let mut len_buf = [0u8; 4];
+                        if stream.read_exact(&mut len_buf).is_err() {
+                            continue;
+                        }
+                        let len = u32::from_be_bytes(len_buf) as usize;
+                        let mut body = vec![0u8; len];
+                        if stream.read_exact(&mut body).is_err() {
+                            continue;
+                        }
+                        let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let req_id = req["requestId"].as_str().unwrap_or("");
+                        let resp = serde_json::to_vec(&serde_json::json!({
+                            "version": 1,
+                            "requestId": req_id,
+                            "result": { "pluginId": "proxy", "prefix": "proxy_" }
+                        }))
+                        .unwrap();
+                        let _ = stream.write_all(&(resp.len() as u32).to_be_bytes());
+                        let _ = stream.write_all(&resp);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        })
+    };
+
+    #[cfg(windows)]
+    let handle = {
+        let pipe_name = format!(
+            r"\\.\pipe\nexus-proxy-auth-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        std::fs::write(
+            home.join("daemon-ipc-endpoint.json"),
+            serde_json::json!({ "version": 1, "path": pipe_name, "token": "test-daemon-tok" }).to_string(),
+        )
+        .unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let join = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+            rt.block_on(async move {
+                use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                use tokio::net::windows::named_pipe::ServerOptions;
+                let mut server = ServerOptions::new().first_pipe_instance(true).create(&pipe_name).unwrap();
+                let _ = ready_tx.send(());
+                while !stop_bg.load(Ordering::Relaxed) {
+                    let conn = tokio::select! {
+                        res = server.connect() => match res {
+                            Ok(()) => server,
+                            Err(_) => break,
+                        },
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => continue,
+                    };
+                    let Ok(next) = ServerOptions::new().create(&pipe_name) else { break };
+                    server = next;
+                    tokio::spawn(async move {
+                        let mut pipe = conn;
+                        let Ok(len) = pipe.read_u32().await else { return };
+                        let mut body = vec![0u8; len as usize];
+                        if pipe.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                        let req: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        let req_id = req["requestId"].as_str().unwrap_or("");
+                        let resp = serde_json::to_vec(&serde_json::json!({
+                            "version": 1,
+                            "requestId": req_id,
+                            "result": { "pluginId": "proxy", "prefix": "proxy_" }
+                        }))
+                        .unwrap();
+                        let _ = pipe.write_u32(resp.len() as u32).await;
+                        let _ = pipe.write_all(&resp).await;
+                        let _ = pipe.flush().await;
+                    });
+                }
+            });
+        });
+        let _ = ready_rx.recv();
+        join
+    };
+
+    (stop, handle)
+}
+
 #[test]
 fn closing_piped_stdin_with_parent_watch_stops_rust_proxy_and_frees_ports() {
     #[cfg(unix)]
@@ -87,9 +201,13 @@ fn closing_piped_stdin_with_parent_watch_stops_rust_proxy_and_frees_ports() {
         std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    let (auth_stop, auth_handle) = spawn_mock_auth_daemon(&tmp);
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_nexus-proxy"))
         .arg("--config")
         .arg(&cfg_path)
+        .env("NEXUS_HOME", &tmp)
+        .env("NEXUS_PLUGIN_DB_TOKEN", "test-proxy-tok")
         .env_remove("NEXUS_CLIENT_KEY")
         .env_remove("NEXUS_AGENT_ID")
         .env_remove("NEXUS_SESSION_ID")
@@ -132,6 +250,8 @@ fn closing_piped_stdin_with_parent_watch_stops_rust_proxy_and_frees_ports() {
     // Both loopback ports must be released immediately after exit.
     TcpListener::bind(("127.0.0.1", control_port)).expect("control port must be free");
     TcpListener::bind(("127.0.0.1", model_port)).expect("model port must be free");
+    auth_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = auth_handle.join();
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
@@ -216,9 +336,13 @@ fn deferred_model_listener_refuses_model_port_until_opened_over_stdin() {
         std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
     }
 
+    let (auth_stop, auth_handle) = spawn_mock_auth_daemon(&tmp);
+
     let mut child = Command::new(env!("CARGO_BIN_EXE_nexus-proxy"))
         .arg("--config")
         .arg(&cfg_path)
+        .env("NEXUS_HOME", &tmp)
+        .env("NEXUS_PLUGIN_DB_TOKEN", "test-proxy-tok")
         .env_remove("NEXUS_CLIENT_KEY")
         .env_remove("NEXUS_AGENT_ID")
         .env_remove("NEXUS_SESSION_ID")
@@ -257,6 +381,8 @@ fn deferred_model_listener_refuses_model_port_until_opened_over_stdin() {
     let model_ready: serde_json::Value =
         serde_json::from_str(model_line.trim()).expect("parse model_ready json");
     assert_eq!(model_ready["status"], "model_ready");
+    auth_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    let _ = auth_handle.join();
 
     TcpStream::connect(("127.0.0.1", model_port)).expect("model port must accept after model_ready");
 

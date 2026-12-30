@@ -70,6 +70,9 @@ export async function world(t, version, { account = null, harness = "claude", de
   upstream.listen(origins ? 443 : 0, "127.0.0.1"); await once(upstream, "listening");
   const path = join(f.directory, "d.sock"), endpoint = join(f.directory, "daemon-ipc-endpoint.json");
   const daemon = await startDaemon(path, async (call, request) => {
+    if (call.method === "whoami") {
+      return { result: { agentId: null, sessionId: "local-operator", tier: "admin" } };
+    }
     if (call.method === "proxy.event") {
       const reply = await w.event(call.params, request.requestId);
       if (reply !== GONE) w.events.push(call.params);

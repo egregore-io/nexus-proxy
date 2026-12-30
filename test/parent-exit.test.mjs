@@ -5,6 +5,7 @@ import net from "node:net";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { startMockDaemon } from "./mock-daemon.mjs";
 import { processFixture } from "./process-fixture.mjs";
 
 const BIN = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "bin", "nexus-proxy.mjs");
@@ -20,12 +21,23 @@ async function waitForPortFree(port) {
 
 test("closing piped stdin with NEXUS_PROXY_PARENT_WATCH_STDIN=1 stops proxy and frees ports", async (t) => {
   const f = await processFixture(t);
+  const mock = await startMockDaemon(t, (req) => ({
+    version: 1,
+    requestId: req.requestId,
+    result: { agentId: null, sessionId: "local-operator", tier: "admin" },
+  }));
+  const childEnv = {
+    ...process.env,
+    NEXUS_HOME: mock.nexusHome,
+    NEXUS_PROXY_PARENT_WATCH_STDIN: "1",
+  };
+  delete childEnv.NEXUS_CLIENT_KEY;
+  delete childEnv.NEXUS_AGENT_ID;
+  delete childEnv.NEXUS_SESSION_ID;
+  delete childEnv.NEXUS_RUNTIME_ID;
   const child = spawn(process.execPath, [BIN, "--config", f.path], {
     stdio: ["pipe", "pipe", "pipe"],
-    env: {
-      ...process.env,
-      NEXUS_PROXY_PARENT_WATCH_STDIN: "1",
-    },
+    env: childEnv,
   });
   t.after(() => {
     if (child.exitCode === null) child.kill("SIGKILL");

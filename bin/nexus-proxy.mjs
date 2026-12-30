@@ -1,24 +1,162 @@
 #!/usr/bin/env node
 import fs from "node:fs";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const args = process.argv.slice(2);
+const PROTOCOL_VERSION = 1;
+const MAX_ENDPOINT_BYTES = 16 * 1024;
+const MAX_FRAME_BYTES = 8 * 1024 * 1024;
+const IPC_TIMEOUT_MS = 5000;
 
-// Defense-in-depth (Slice 8b): refuse invocation from inside any agent session so internal
-// daemon/worker/RPC/hook entrypoints can never be triggered by untrusted agent processes.
-for (const envVar of ["NEXUS_CLIENT_KEY", "NEXUS_AGENT_ID", "NEXUS_SESSION_ID", "NEXUS_RUNTIME_ID"]) {
-  if (typeof process.env[envVar] === "string" && process.env[envVar].trim().length > 0) {
-    process.stderr.write(
-      JSON.stringify({
-        error: {
-          code: "operator_only",
-          message: `refusing operator-only proxy entrypoint inside agent session (${envVar} is set)`,
+function failOperatorOnly(message) {
+  process.stderr.write(
+    JSON.stringify({
+      error: {
+        code: "operator_only",
+        message,
+      },
+    }) + "\n",
+  );
+  process.exit(1);
+}
+
+function resolveNexusHome() {
+  const configured = (process.env.NEXUS_HOME || "").trim();
+  if (configured) return configured;
+  return path.join(process.env.HOME || process.env.USERPROFILE || "/", ".nexus");
+}
+
+function readEndpointManifest(manifestPath) {
+  const flags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0);
+  const fd = fs.openSync(manifestPath, flags);
+  try {
+    const st = fs.fstatSync(fd);
+    if (!st.isFile() || st.size > MAX_ENDPOINT_BYTES) {
+      throw new Error("invalid endpoint manifest");
+    }
+    const buf = Buffer.alloc(st.size);
+    let offset = 0;
+    while (offset < st.size) {
+      const n = fs.readSync(fd, buf, offset, st.size - offset, offset);
+      if (n <= 0) break;
+      offset += n;
+    }
+    const parsed = JSON.parse(buf.subarray(0, offset).toString("utf8"));
+    if (parsed?.version !== PROTOCOL_VERSION || typeof parsed?.path !== "string" || !parsed.path || typeof parsed?.token !== "string" || !parsed.token.trim()) {
+      throw new Error("invalid endpoint manifest");
+    }
+    return parsed;
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function sendDaemonFrame(socketPath, reqObj) {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(JSON.stringify(reqObj), "utf8");
+    if (payload.length > MAX_FRAME_BYTES) {
+      reject(new Error("request exceeds frame limit"));
+      return;
+    }
+    const header = Buffer.alloc(4);
+    header.writeUInt32BE(payload.length, 0);
+    const sock = net.createConnection(socketPath);
+    let settled = false;
+    const chunks = [];
+    let totalLen = 0;
+    let expectedLen = null;
+    const finish = (err, val) => {
+      if (settled) return;
+      settled = true;
+      sock.destroy();
+      if (err) reject(err);
+      else resolve(val);
+    };
+    sock.setTimeout(IPC_TIMEOUT_MS, () => finish(new Error("daemon timed out")));
+    sock.on("error", (err) => finish(err));
+    sock.on("connect", () => {
+      sock.write(header);
+      sock.write(payload);
+    });
+    sock.on("data", (chunk) => {
+      chunks.push(chunk);
+      totalLen += chunk.length;
+      if (expectedLen === null && totalLen >= 4) {
+        expectedLen = Buffer.concat(chunks, totalLen).readUInt32BE(0);
+        if (expectedLen === 0 || expectedLen > MAX_FRAME_BYTES) {
+          finish(new Error("invalid reply length"));
+          return;
+        }
+      }
+      if (expectedLen !== null && totalLen >= 4 + expectedLen) {
+        try {
+          const body = Buffer.concat(chunks, totalLen).subarray(4, 4 + expectedLen);
+          finish(null, JSON.parse(body.toString("utf8")));
+        } catch (err) {
+          finish(err);
+        }
+      }
+    });
+    sock.on("end", () => finish(new Error("daemon closed connection before replying")));
+  });
+}
+
+async function verifyLocalCaller() {
+  const manifestPath = path.join(resolveNexusHome(), "daemon-ipc-endpoint.json");
+  let ep;
+  try {
+    ep = readEndpointManifest(manifestPath);
+  } catch (err) {
+    failOperatorOnly(`unable to verify caller with daemon (${err?.message || err})`);
+  }
+  const requestId = `proxy-chk-${process.pid}`;
+  const pluginToken = (process.env.NEXUS_PLUGIN_DB_TOKEN || "").trim();
+  const req = pluginToken
+    ? {
+        version: PROTOCOL_VERSION,
+        token: ep.token,
+        requestId,
+        caller: null,
+        call: { mode: "query", method: "plugin.db.whoami", params: { pluginToken } },
+      }
+    : {
+        version: PROTOCOL_VERSION,
+        token: ep.token,
+        requestId,
+        caller: {
+          name: "nexus-proxy",
+          project: "default",
+          sessionId: "local-operator",
+          runtimeId: "local-operator",
+          kind: "human",
+          locality: "local",
+          access: "local-operator",
+          tier: "admin",
         },
-      }) + "\n",
-    );
-    process.exit(1);
+        call: { mode: "query", method: "whoami", params: null },
+      };
+  let resp;
+  try {
+    resp = await sendDaemonFrame(ep.path, req);
+  } catch (err) {
+    failOperatorOnly(`unable to verify caller with daemon (${err?.message || err})`);
+  }
+  if (resp?.version !== PROTOCOL_VERSION || resp?.requestId !== requestId || resp?.error) {
+    failOperatorOnly("unable to verify caller with daemon");
+  }
+  if (pluginToken) {
+    if (resp?.result?.pluginId !== "proxy") {
+      failOperatorOnly("plugin token does not match proxy plugin");
+    }
+  } else {
+    const result = resp?.result;
+    const hasAgentId = result && (result.agentId !== undefined && result.agentId !== null || result.agent_id !== undefined && result.agent_id !== null);
+    if (!result || hasAgentId || result.sessionId !== "local-operator" || result.tier !== "admin") {
+      failOperatorOnly("caller does not hold local operator authority");
+    }
   }
 }
 
@@ -53,6 +191,7 @@ function resolveModuleUrl(relFromSrc) {
 
 // Plugin standard entrypoints (worker, one-shot RPC, lifecycle hooks)
 if (args.includes("--plugin-worker")) {
+  await verifyLocalCaller();
   try {
     const { runWorkerLoop } = await import(resolveModuleUrl("plugin-worker.mjs"));
     await runWorkerLoop();
@@ -61,6 +200,7 @@ if (args.includes("--plugin-worker")) {
     process.exitCode = 1;
   }
 } else if (args.includes("--plugin-rpc")) {
+  await verifyLocalCaller();
   try {
     const { runOneshotRpc } = await import(resolveModuleUrl("plugin-worker.mjs"));
     await runOneshotRpc();
@@ -69,6 +209,7 @@ if (args.includes("--plugin-worker")) {
     process.exitCode = 1;
   }
 } else if (args[0] === "on-enable" || args[0] === "on-upgrade") {
+  await verifyLocalCaller();
   try {
     const { runEnableOrUpgradeHook } = await import(resolveModuleUrl("plugin-worker.mjs"));
     const report = await runEnableOrUpgradeHook();
@@ -78,6 +219,7 @@ if (args.includes("--plugin-worker")) {
     process.exitCode = 1;
   }
 } else if (args[0] === "on-disable" || args[0] === "on-remove") {
+  await verifyLocalCaller();
   process.stdout.write(JSON.stringify({ ok: true, hook: args[0] }) + "\n");
 } else {
   // Standalone proxy server mode (`nexus-proxy --config <path>`) — unchanged parity.
@@ -88,6 +230,7 @@ if (args.includes("--plugin-worker")) {
     process.stdout.write("Usage: nexus proxy --config <path>\nStart the managed proxy using the supplied configuration file.\n");
     process.exit(0);
   }
+  await verifyLocalCaller();
   let proxy;
   let stopping = false;
   const stop = () => {

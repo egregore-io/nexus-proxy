@@ -470,7 +470,7 @@ fn read_segment_records_after(
     path: &Path,
     after_seq: u64,
     start_offset: u64,
-) -> io::Result<(Vec<(u64, Vec<u8>)>, u64)> {
+) -> io::Result<SegmentRecords> {
     let mut file = match File::open(path) {
         Ok(f) => f,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), start_offset)),
@@ -616,6 +616,7 @@ fn open_private_truncate(path: &Path) -> io::Result<File> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::useless_conversion)]
 fn available_disk_bytes(path: &Path) -> Option<u64> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
