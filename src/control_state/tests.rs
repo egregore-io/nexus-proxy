@@ -503,7 +503,8 @@ async fn waiting_for_a_request_can_be_given_up() {
 }
 
 /// plain storage failures are redacted and leave the service closed to further
-/// admission
+/// admission (unlinking an open SQLite file is disallowed on Windows with code 32)
+#[cfg(unix)]
 #[tokio::test]
 async fn a_lost_database_ends_all_service() {
     let f = Fixture::new();

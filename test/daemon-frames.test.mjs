@@ -32,9 +32,11 @@ test("events wait on disk while the daemon is away and then arrive framed, in or
 
   // The program sends nothing before its questions are answered, so for it the
   // daemon is there and only loses the events.
-  const questions = process.env.NEXUS_PROXY_TEST_PROGRAM && await startDaemon(join(f.directory, "q.sock"), call => call.method === "proxy.event" ? GONE : nobodyAttached(call));
-  if (questions) questions.announce(endpoint);
+  const questions = await startDaemon(join(f.directory, "q.sock"), call => call.method === "proxy.event" ? GONE : nobodyAttached(call));
+  t.after(() => questions.close());
+  questions.announce(endpoint);
   const first = await proxyChild(f, { ca: tls.ca, env }), control = controlClient(f, first);
+  await questions.close();
   const binding = { bindingId, agentId: "a_e2e", sessionId: "s_e2e", runtimeId: "r_e2e", incarnation: 1, launchGeneration: 1, harness: "claude" };
   await control.send("health", {}, { instanceId: null });
   await control.send("launch", { binding, routeToken, protocol: "anthropic.messages", routeSuffix: "claude",

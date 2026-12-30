@@ -415,12 +415,12 @@ impl ModelService {
         Self::with_roots_and_recorder(state, events, stream, hooks, recorder, trusted_roots())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn with_hooks(state: ControlState, events: Events, stream: RawStream, hooks: Hooks) -> Outcome<Arc<Self>> {
         Self::with_hooks_and_recorder(state, events, stream, hooks, RecorderFeed::disabled())
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(dead_code)]
     pub fn with_roots(
         state: ControlState,
         events: Events,

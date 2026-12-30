@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { createServer, request } from "node:http";
 import { once } from "node:events";
 import { spawn } from "node:child_process";
+import { startMockDaemon } from "./mock-daemon.mjs";
 import { proxyProgram } from "./proxy-program.mjs";
 import { loadProxyConfiguration } from "../src/process-config.mjs";
 import { startProxy } from "../src/proxy-process.mjs";
@@ -63,8 +64,13 @@ test("failed fixed control bind closes only the new model listener, preserving t
 
 test("standalone entry reports only instance readiness, handles SIGTERM and sanitizes startup errors", async t => {
   const f = await processFixture(t);
+  const mock = await startMockDaemon(t, (req) => ({
+    version: 1,
+    requestId: req.requestId,
+    result: { agentId: null, sessionId: "local-operator", tier: "admin" },
+  }));
   const child = spawn(...proxyProgram(["--config", f.path]), { stdio: ["ignore", "pipe", "pipe"],
-    env: { PATH: process.env.PATH, HOME: f.directory, NODE_NO_WARNINGS: "1" } });
+    env: { PATH: process.env.PATH, HOME: f.directory, NEXUS_HOME: mock.nexusHome, NODE_NO_WARNINGS: "1" } });
   let stdout = "", stderr = "";
   child.stdout.on("data", data => { stdout += data; }); child.stderr.on("data", data => { stderr += data; });
   t.after(() => { if (child.exitCode === null) child.kill("SIGKILL"); });
@@ -77,7 +83,7 @@ test("standalone entry reports only instance readiness, handles SIGTERM and sani
   const exited = once(child, "exit"); child.kill("SIGTERM");
   assert.deepEqual(await exited, [0, null]);
   const bad = spawn(...proxyProgram(["--config", f.path + ".missing-private-name"]),
-    { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH, NODE_NO_WARNINGS: "1" } });
+    { stdio: ["ignore", "pipe", "pipe"], env: { PATH: process.env.PATH, HOME: f.directory, NEXUS_HOME: mock.nexusHome, NODE_NO_WARNINGS: "1" } });
   let badOutput = ""; bad.stderr.on("data", data => { badOutput += data; });
   assert.equal((await once(bad, "exit"))[0], 1);
   assert.deepEqual(JSON.parse(badOutput), { error: { code: "proxy_unavailable" } });

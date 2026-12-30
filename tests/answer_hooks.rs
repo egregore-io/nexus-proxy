@@ -327,6 +327,11 @@ mod answer_hooks_e2e {
                     let current = scenario.lock().await.clone();
 
                     let reply = match method {
+                        "plugin.db.whoami" => json!({
+                            "version": 1,
+                            "requestId": req_id,
+                            "result": { "pluginId": "proxy", "prefix": "proxy_" }
+                        }),
                         "plugin.proxy.evaluate_request" => {
                             let inspect = !matches!(current, Scenario::FastPath);
                             json!({
@@ -571,6 +576,7 @@ mod answer_hooks_e2e {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("NODE_EXTRA_CA_CERTS", &ca_path)
+            .env("NEXUS_HOME", &temp.0)
             .env("NEXUS_PLUGIN_DB_TOKEN", "fake-proxy-plugin-token")
             .env("NEXUS_PROXY_HOOK_TIMEOUT_MS", "200")
             .stdout(Stdio::piped())

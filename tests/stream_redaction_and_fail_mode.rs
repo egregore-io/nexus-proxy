@@ -247,6 +247,7 @@ mod redaction_and_fail_mode_e2e {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn control_call(
         port: u16,
         key: &[u8; 32],
@@ -402,6 +403,12 @@ mod redaction_and_fail_mode_e2e {
                 .to_string()
                 .as_bytes(),
         );
+        write_private(
+            &dir.0.join("daemon-ipc-endpoint.json"),
+            json!({ "version": 1, "path": daemon_sock, "token": "fake-daemon-token" })
+                .to_string()
+                .as_bytes(),
+        );
         let daemon_listener = UnixListener::bind(&daemon_sock).unwrap();
         let behavior = Arc::new(Mutex::new(HookBehavior::ModifyAndReplace));
         let behavior_srv = Arc::clone(&behavior);
@@ -422,6 +429,11 @@ mod redaction_and_fail_mode_e2e {
                     let cur = *behavior.lock().await;
 
                     let reply = match (method, cur) {
+                        ("plugin.db.whoami", _) => json!({
+                            "version": 1,
+                            "requestId": req_id,
+                            "result": { "pluginId": "proxy", "prefix": "proxy_" }
+                        }),
                         (_, HookBehavior::SlowTimeout) => {
                             tokio::time::sleep(Duration::from_secs(2)).await;
                             return;
@@ -600,6 +612,7 @@ mod redaction_and_fail_mode_e2e {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("NODE_EXTRA_CA_CERTS", &ca_path)
+            .env("NEXUS_HOME", &dir.0)
             .env("NEXUS_PLUGIN_DB_TOKEN", "fake-proxy-plugin-token")
             .env("NEXUS_PROXY_HOOK_TIMEOUT_MS", "200")
             .env("NEXUS_PROXY_REQUEST_HOOKS_FAIL_CLOSED", "0")

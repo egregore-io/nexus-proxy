@@ -18,8 +18,8 @@ test("operator help loads the server modules without starting the proxy", () => 
   assert.equal(run(["--help", "extra"]).status, 1);
 });
 
-test("help retains the operator boundary", () => {
+test("help ignores unrelated session environment variables", () => {
   const result = run(["--help"], { NEXUS_SESSION_ID: "test-session" });
-  assert.equal(result.status, 1);
-  assert.match(result.stderr, /operator_only/);
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /^Usage: nexus proxy --config <path>/);
 });

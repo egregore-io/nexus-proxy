@@ -187,6 +187,7 @@ mod hooks_e2e {
         format!("{ts}.{mac_hex}")
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn control_call(
         port: u16,
         key: &[u8; 32],
@@ -318,7 +319,9 @@ mod hooks_e2e {
                     let method = req["call"]["method"].as_str().unwrap_or("");
                     let params = req["call"]["params"].clone();
 
-                    let reply = if method == "plugin.proxy.evaluate_request" {
+                    let reply = if method == "plugin.db.whoami" {
+                        json!({"version": 1, "requestId": req_id, "result": {"pluginId": "proxy", "prefix": "proxy_"}})
+                    } else if method == "plugin.proxy.evaluate_request" {
                         calls.lock().await.push(params.clone());
                         let current = mode.lock().await.clone();
                         match current {
@@ -515,6 +518,7 @@ mod hooks_e2e {
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("NODE_EXTRA_CA_CERTS", &ca_path)
+            .env("NEXUS_HOME", &temp.0)
             .env("NEXUS_PLUGIN_DB_TOKEN", "fake-proxy-plugin-token")
             .env("NEXUS_PROXY_HOOK_TIMEOUT_MS", "200")
             .stdout(Stdio::piped())

@@ -930,9 +930,11 @@ mod rules {
         (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow)
     }
 
+    type FileVersion = ((u64, u64), u64, (u32, u32), (u32, u32));
+
     pub struct Snapshot {
         pub len: u64,
-        version: ((u64, u64), u64, (u32, u32), (u32, u32)),
+        version: FileVersion,
     }
 
     impl Snapshot {
