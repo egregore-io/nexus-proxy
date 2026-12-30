@@ -89,14 +89,14 @@ mod request_body_hooks_e2e {
             assert!(status.success(), "openssl failed for {args:?}");
         };
         run(&[
-            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
             "-keyout", ca_key.to_str().unwrap(), "-out", ca.to_str().unwrap(),
             "-days", "1", "-sha256", "-subj", "/CN=Disposable Body Hook Test CA",
             "-addext", "basicConstraints=critical,CA:TRUE",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign",
         ]);
         run(&[
-            "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "req", "-new", "-newkey", "rsa:2048", "-nodes",
             "-keyout", leaf_key.to_str().unwrap(), "-out", csr.to_str().unwrap(),
             "-subj", "/CN=127.0.0.1", "-sha256",
         ]);

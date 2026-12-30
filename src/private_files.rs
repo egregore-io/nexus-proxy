@@ -930,9 +930,17 @@ mod rules {
         (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow)
     }
 
+    #[derive(PartialEq, Eq)]
+    struct SnapshotVersion {
+        identity: (u64, u64),
+        len: u64,
+        created: (u32, u32),
+        modified: (u32, u32),
+    }
+
     pub struct Snapshot {
         pub len: u64,
-        version: ((u64, u64), u64, (u32, u32), (u32, u32)),
+        version: SnapshotVersion,
     }
 
     impl Snapshot {
@@ -943,12 +951,12 @@ mod rules {
 
     fn snapshot_from_info(info: &BY_HANDLE_FILE_INFORMATION) -> Snapshot {
         let len = info_size(info);
-        let version = (
-            info_identity(info),
+        let version = SnapshotVersion {
+            identity: info_identity(info),
             len,
-            (info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime),
-            (info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
-        );
+            created: (info.ftCreationTime.dwHighDateTime, info.ftCreationTime.dwLowDateTime),
+            modified: (info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
+        };
         Snapshot { len, version }
     }
 

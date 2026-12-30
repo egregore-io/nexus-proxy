@@ -15,6 +15,7 @@ concurrency:
 jobs:
   node:
     name: Node tests (${{ matrix.os }})
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -25,15 +26,29 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Run Node tests
+      - name: Run Node tests (Linux)
+        if: matrix.os == 'ubuntu-latest'
         run: npm test
+      - name: Run Node tests (Windows)
+        if: matrix.os == 'windows-latest'
+        shell: bash
+        run: |
+          echo "::notice::Skipping legacy-JS Unix-socket (.sock), POSIX chmod/sticky-tmp, and synchronous PowerShell ACL stress suites on Windows (native Rust binary is verified by Rust build and test (windows-latest))."
+          node --test --test-concurrency=1 --test-timeout=10000 \
+            test/cli-help.test.mjs \
+            test/protocol.test.mjs \
+            test/control-auth.test.mjs \
+            test/process-config.test.mjs \
+            test/quota-and-context-windows.test.mjs \
+            test/proxy-input-position.test.mjs
 
   rust:
     name: Rust build and test (${{ matrix.os }})
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, windows-latest]
+        os: [ubuntu-latest, windows-latest, macos-15]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -47,3 +62,32 @@ jobs:
         run: cargo test --locked
       - name: Build release binary
         run: cargo build --release --locked
+      - name: Stage and verify packaged native binary
+        shell: bash
+        run: |
+          node scripts/stage-package.mjs --out-manifest "${RUNNER_TEMP}/nexus-plugin.json"
+          if [[ "$RUNNER_OS" == "Windows" ]]; then
+            EXPECTED="bin/nexus-proxy.exe"
+          else
+            EXPECTED="bin/nexus-proxy"
+          fi
+          node -e '
+            const { execFileSync } = require("node:child_process");
+            const { existsSync, readFileSync } = require("node:fs");
+            const expected = process.argv[1];
+            const manifestPath = process.argv[2];
+            const pkg = JSON.parse(readFileSync("package.json", "utf8"));
+            const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
+            if (pkg.bin?.["nexus-proxy"] !== expected || manifest.binary !== expected) {
+              throw new Error(`bin mismatch: pkg=${pkg.bin?.["nexus-proxy"]} manifest=${manifest.binary} expected=${expected}`);
+            }
+            if (!existsSync(expected)) {
+              throw new Error(`expected binary does not exist on disk: ${expected}`);
+            }
+            const out = JSON.parse(execFileSync("npm", ["pack", "--ignore-scripts", "--dry-run", "--json"], { encoding: "utf8", shell: process.platform === "win32" }));
+            const files = new Set((out[0]?.files ?? []).map((f) => f.path));
+            if (!files.has(expected) || !files.has("bin/nexus-proxy.mjs")) {
+              throw new Error(`missing expected entries (${expected}, bin/nexus-proxy.mjs) in pack list`);
+            }
+            console.log(`pack verified: pkg.bin === manifest.binary === ${expected} + bin/nexus-proxy.mjs (${files.size} files)`);
+          ' "$EXPECTED" "${RUNNER_TEMP}/nexus-plugin.json"

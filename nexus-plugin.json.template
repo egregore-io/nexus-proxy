@@ -15,7 +15,7 @@
       "subcommands": []
     }
   ],
-  "binary": "bin/nexus-proxy.mjs",
+  "binary": "bin/nexus-proxy",
   "stateDir": "proxy",
   "requires": {
     "minNexusVersion": "0.2.5"
@@ -101,6 +101,7 @@
   },
   "capabilities": ["proxy.routing", "auth_manager.proxy"],
   "files": {
+    "bin/nexus-proxy": "__REPLACE_WITH_64_HEX_SHA256__",
     "bin/nexus-proxy.mjs": "__REPLACE_WITH_64_HEX_SHA256__",
     "src/plugin-db-client.mjs": "__REPLACE_WITH_64_HEX_SHA256__",
     "src/plugin-worker.mjs": "__REPLACE_WITH_64_HEX_SHA256__"

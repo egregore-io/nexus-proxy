@@ -3,22 +3,37 @@
 //! 2. A made-up program with a made-up binary format passes through byte for byte.
 //! 3. Streaming arrives piece by piece in both directions.
 
+#[cfg(unix)]
 use base64::Engine;
+#[cfg(unix)]
 use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
+#[cfg(unix)]
 use hmac::{Hmac, Mac};
+#[cfg(unix)]
 use serde_json::{Value, json};
+#[cfg(unix)]
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
 use std::process::{Command, Stdio};
+#[cfg(unix)]
 use std::sync::Arc;
+#[cfg(unix)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+#[cfg(unix)]
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
 use tokio::sync::Notify;
+#[cfg(unix)]
 use tokio_rustls::TlsAcceptor;
+#[cfg(unix)]
 use tokio_rustls::rustls::ServerConfig;
+#[cfg(unix)]
 use tokio_rustls::rustls::pki_types::pem::PemObject;
+#[cfg(unix)]
 use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
 
 fn rust_files(folder: &Path, out: &mut Vec<PathBuf>) {
@@ -114,14 +129,14 @@ mod end_to_end {
             assert!(status.success(), "openssl failed for {args:?}");
         };
         run(&[
-            "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "req", "-x509", "-newkey", "rsa:2048", "-nodes",
             "-keyout", ca_key.to_str().unwrap(), "-out", ca.to_str().unwrap(),
             "-days", "1", "-sha256", "-subj", "/CN=Disposable Proxy Test CA",
             "-addext", "basicConstraints=critical,CA:TRUE",
             "-addext", "keyUsage=critical,keyCertSign,cRLSign",
         ]);
         run(&[
-            "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes",
+            "req", "-new", "-newkey", "rsa:2048", "-nodes",
             "-keyout", leaf_key.to_str().unwrap(), "-out", csr.to_str().unwrap(),
             "-subj", "/CN=127.0.0.1", "-sha256",
         ]);
@@ -246,6 +261,7 @@ mod end_to_end {
         out
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn control_call(
         port: u16,
         key: &[u8; 32],
