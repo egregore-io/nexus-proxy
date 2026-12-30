@@ -123,6 +123,8 @@ pub struct HookDecision {
     pub hook_changes: Vec<HookChange>,
     pub step: Option<Value>,
     pub prompt_refs: Option<Value>,
+    pub event_meta: Option<serde_json::Map<String, Value>>,
+    pub retry_wait_ms: Option<u64>,
     pub modified: bool,
 }
 
@@ -589,6 +591,19 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
         Some(_) => return Err(HookError::Malformed),
     };
 
+    let event_meta = parse_event_meta(map.get("eventMeta"))?;
+
+    let retry_wait_ms = match map.get("retryWaitMs") {
+        None | Some(Value::Null) => None,
+        Some(v) => {
+            let ms = v.as_u64().ok_or(HookError::Malformed)?;
+            if ms > 600_000 {
+                return Err(HookError::Malformed);
+            }
+            Some(ms)
+        }
+    };
+
     let modified = match map.get("modified") {
         None | Some(Value::Null) => {
             replace_body.is_some()
@@ -627,8 +642,37 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
         hook_changes,
         step,
         prompt_refs,
+        event_meta,
+        retry_wait_ms,
         modified,
     })
+}
+
+fn parse_event_meta(raw: Option<&Value>) -> Result<Option<serde_json::Map<String, Value>>, HookError> {
+    let Some(val) = raw else { return Ok(None) };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else { return Err(HookError::Malformed) };
+    if obj.len() > 16 {
+        return Err(HookError::Malformed);
+    }
+    let mut out = serde_json::Map::with_capacity(obj.len());
+    for (k, v) in obj {
+        if k.is_empty() || k.len() > 64 || !k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Err(HookError::Malformed);
+        }
+        match v {
+            Value::Null | Value::Bool(_) | Value::Number(_) => {
+                out.insert(k.clone(), v.clone());
+            }
+            Value::String(s) if s.len() <= 256 => {
+                out.insert(k.clone(), v.clone());
+            }
+            _ => return Err(HookError::Malformed),
+        }
+    }
+    Ok((!out.is_empty()).then_some(out))
 }
 
 /// Strictly validate the JSON reply from `plugin.proxy.evaluate_response`.
@@ -1154,5 +1198,31 @@ mod tests {
         assert_eq!(decision.upstream_override.unwrap().origin, "https://api.example.test");
         assert_eq!(decision.retry_on_statuses, vec![401]);
         assert_eq!(decision.retry_token.as_deref(), Some("tok-1"));
+    }
+
+    #[test]
+    fn parse_decision_validates_event_meta_and_retry_wait_ms() {
+        let decision = parse_decision(json!({
+            "allow": true,
+            "eventMeta": {"loginRef": "ref_1", "loginHandle": "handle_a", "flag": true, "n": 2},
+            "retryWaitMs": 1500
+        }))
+        .unwrap();
+        let meta = decision.event_meta.expect("eventMeta parsed");
+        assert_eq!(meta.get("loginRef").and_then(Value::as_str), Some("ref_1"));
+        assert_eq!(decision.retry_wait_ms, Some(1500));
+
+        assert_eq!(
+            parse_decision(json!({"allow": true, "eventMeta": {"nested": {"a": 1}}})).unwrap_err(),
+            HookError::Malformed
+        );
+        assert_eq!(
+            parse_decision(json!({"allow": true, "eventMeta": ["bad"]})).unwrap_err(),
+            HookError::Malformed
+        );
+        assert_eq!(
+            parse_decision(json!({"allow": true, "retryWaitMs": 600_001})).unwrap_err(),
+            HookError::Malformed
+        );
     }
 }
