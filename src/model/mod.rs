@@ -988,7 +988,7 @@ impl ModelService {
                         let sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
                         tokio::pin!(sleep);
                         tokio::select! {
-                            _ = &mut sleep => {}
+                            () = &mut sleep => {}
                             stopped = send_ctx.exchange_stop.wait_for(Option::is_some) => {
                                 let stop_reason = stopped
                                     .ok()
