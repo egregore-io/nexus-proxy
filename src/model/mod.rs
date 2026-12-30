@@ -35,7 +35,7 @@ use crate::protocol::is_digest;
 use crate::recorder_feed::{RecordRequestHead, RecorderExchange, RecorderFeed};
 use crate::refusal::*;
 use crate::stream::{ExchangeStream, RawStream, StartHead};
-use relay::{InspectedBody, Relayed, ResponseContext, Sent};
+use relay::{InspectedBody, Relayed, ResponseContext, Sent, merge_event_meta};
 
 /// Providers close idle connections after a while; ours go first.
 const IDLE_CONNECTION: Duration = Duration::from_secs(20);
@@ -402,6 +402,24 @@ struct SendContext<'a> {
     attempt: u32,
     binding: &'a serde_json::Value,
     log_id: &'a str,
+    event_meta: Option<&'a serde_json::Map<String, serde_json::Value>>,
+}
+
+fn parse_retry_after_ms(headers: &hyper::HeaderMap) -> Option<u64> {
+    if let Some(raw) = headers.get("retry-after-ms").and_then(|v| v.to_str().ok())
+        && let Ok(ms) = raw.trim().parse::<u64>()
+    {
+        return Some(ms.min(600_000));
+    }
+    let raw = headers.get(header::RETRY_AFTER).and_then(|v| v.to_str().ok())?;
+    let trimmed = raw.trim();
+    if let Ok(secs) = trimmed.parse::<f64>()
+        && secs.is_finite()
+        && secs >= 0.0
+    {
+        return Some(((secs * 1000.0).ceil() as u64).min(600_000));
+    }
+    None
 }
 
 impl ModelService {
@@ -475,11 +493,15 @@ impl ModelService {
                 let kind = if timed_out { "timeout" } else { "network" };
                 ctx.exchange.finish(false, None, Some(kind));
                 ctx.recorder.finish(ctx.attempt, false, None, Some(kind));
-                self.events.emit(json!({
-                    "kind": "proxy_error", "lane": "delivery",
-                    "agentId": ctx.binding["agentId"], "sessionId": ctx.binding["sessionId"],
-                    "traceId": ctx.log_id, "errorKind": kind, "ts": wall_ms(),
-                }));
+                self.events.emit(merge_event_meta(
+                    json!({
+                        "kind": "proxy_error", "lane": "delivery",
+                        "agentId": ctx.binding["agentId"], "sessionId": ctx.binding["sessionId"],
+                        "bindingId": ctx.permit.binding_id(),
+                        "traceId": ctx.log_id, "errorKind": kind, "ts": wall_ms(),
+                    }),
+                    ctx.event_meta,
+                ));
                 if timed_out { Stop::TimedOut } else { UNAVAILABLE.into() }
             }),
             () = ctx.permit.stopped() => {
@@ -687,6 +709,7 @@ impl ModelService {
                     headers: &head.headers,
                     step: decision.step.as_ref(),
                     prompt_refs: decision.prompt_refs.as_ref(),
+                    event_meta: decision.event_meta.as_ref(),
                     hook_changes: &decision.hook_changes,
                     before_headers: Some(&scrubbed_headers),
                     before_body: pre_hook_body.as_deref(),
@@ -764,6 +787,7 @@ impl ModelService {
             headers: &attempt_headers,
             step: decision.step.as_ref(),
             prompt_refs: decision.prompt_refs.as_ref(),
+            event_meta: decision.event_meta.as_ref(),
             hook_changes: &decision.hook_changes,
             before_headers: audit_before_headers,
             before_body: audit_before_body,
@@ -771,6 +795,7 @@ impl ModelService {
 
         let mut retry_count = 0u32;
         let mut inspect_response = decision.inspect_response;
+        let mut active_event_meta = decision.event_meta.clone();
         let answer = if !decision.retry_on_statuses.is_empty() {
             // Buffer request body so a single hook-requested retry can replay exact post-hook bytes.
             let replay_bytes = collect_replay_bytes(body).await?;
@@ -787,6 +812,7 @@ impl ModelService {
                 attempt: 0,
                 binding: &binding,
                 log_id: &log_id,
+                event_meta: active_event_meta.as_ref(),
             };
             let first = self
                 .send_upstream(
@@ -799,6 +825,7 @@ impl ModelService {
                 )
                 .await?;
             let first_status = first.status().as_u16();
+            let first_retry_after_ms = parse_retry_after_ms(first.headers());
             if decision.retry_on_statuses.contains(&first_status) {
                 drop(first);
                 recorder.record_attempt_failed(0, first_status, "retry_status");
@@ -827,6 +854,25 @@ impl ModelService {
                 {
                     Ok(d) => d,
                     Err(_) => {
+                        if first_status == 401 {
+                            self.events.emit(merge_event_meta(
+                                json!({
+                                    "kind": "proxy_error",
+                                    "lane": "delivery",
+                                    "agentId": binding["agentId"],
+                                    "sessionId": binding["sessionId"],
+                                    "bindingId": permit.binding_id(),
+                                    "traceId": log_id,
+                                    "status": 401,
+                                    "errorKind": "auth",
+                                    "retriesExhausted": true,
+                                    "retryCount": 0,
+                                    "reason": "auth_retry_hook_failed",
+                                    "ts": wall_ms(),
+                                }),
+                                active_event_meta.as_ref(),
+                            ));
+                        }
                         log::record(json!({
                             "event": "proxy.hook.error",
                             "stage": "retry",
@@ -837,9 +883,51 @@ impl ModelService {
                         return Err(UNAVAILABLE.into());
                     }
                 };
+                let retry_event_meta = retry_decision
+                    .event_meta
+                    .as_ref()
+                    .or(active_event_meta.as_ref());
+                send_ctx.event_meta = retry_event_meta;
                 self.stream
                     .add_redactions(&retry_decision.redact_headers, &retry_decision.redact_query_params);
                 if !retry_decision.allow {
+                    if first_status == 401 {
+                        self.events.emit(merge_event_meta(
+                            json!({
+                                "kind": "proxy_error",
+                                "lane": "delivery",
+                                "agentId": binding["agentId"],
+                                "sessionId": binding["sessionId"],
+                                "bindingId": permit.binding_id(),
+                                "traceId": log_id,
+                                "status": 401,
+                                "errorKind": "auth",
+                                "retriesExhausted": true,
+                                "retryCount": 0,
+                                "reason": retry_decision.reason.as_deref().unwrap_or("auth_retry_denied"),
+                                "ts": wall_ms(),
+                            }),
+                            retry_event_meta,
+                        ));
+                    } else if first_status == 429 {
+                        let mut err_ev = json!({
+                            "kind": "proxy_error",
+                            "lane": "delivery",
+                            "agentId": binding["agentId"],
+                            "sessionId": binding["sessionId"],
+                            "bindingId": permit.binding_id(),
+                            "traceId": log_id,
+                            "status": 429,
+                            "errorKind": "rate_limit",
+                            "retriesExhausted": true,
+                            "retryCount": 0,
+                            "ts": wall_ms(),
+                        });
+                        if let Some(ms) = first_retry_after_ms {
+                            err_ev["retryAfterMs"] = ms.into();
+                        }
+                        self.events.emit(merge_event_meta(err_ev, retry_event_meta));
+                    }
                     let (code, response) = retry_decision.stop_response();
                     log_hook_stop("request", &exchange_id, code, retry_decision.actor.as_deref());
                     exchange.finish(false, Some(code), Some("stopped_by_hook"));
@@ -863,17 +951,55 @@ impl ModelService {
                 );
                 retry_count = 1;
                 if first_status == 401 {
-                    self.events.emit(json!({
-                        "kind": "credential_retry_after_401",
-                        "lane": "analytics",
+                    self.events.emit(merge_event_meta(
+                        json!({
+                            "kind": "credential_retry_after_401",
+                            "lane": "analytics",
+                            "agentId": binding["agentId"],
+                            "sessionId": binding["sessionId"],
+                            "bindingId": permit.binding_id(),
+                            "traceId": log_id,
+                            "status": first_status,
+                            "retryCount": 1,
+                            "ts": wall_ms(),
+                        }),
+                        retry_event_meta,
+                    ));
+                } else if first_status == 429 {
+                    let wait_ms = retry_decision.retry_wait_ms.unwrap_or(0);
+                    let mut wait_ev = json!({
+                        "kind": "rate_limit_wait",
+                        "lane": "delivery",
                         "agentId": binding["agentId"],
                         "sessionId": binding["sessionId"],
                         "bindingId": permit.binding_id(),
                         "traceId": log_id,
                         "status": first_status,
+                        "errorKind": "rate_limit",
                         "retryCount": 1,
+                        "waitMs": wait_ms,
                         "ts": wall_ms(),
-                    }));
+                    });
+                    if let Some(ms) = first_retry_after_ms {
+                        wait_ev["retryAfterMs"] = ms.into();
+                    }
+                    self.events.emit(merge_event_meta(wait_ev, retry_event_meta));
+                    if wait_ms > 0 {
+                        let sleep = tokio::time::sleep(Duration::from_millis(wait_ms));
+                        tokio::pin!(sleep);
+                        tokio::select! {
+                            _ = &mut sleep => {}
+                            stopped = send_ctx.exchange_stop.wait_for(Option::is_some) => {
+                                let stop_reason = stopped
+                                    .ok()
+                                    .and_then(|v| v.clone())
+                                    .unwrap_or_else(|| "stopped".to_string());
+                                exchange.finish(false, Some(first_status), Some(&stop_reason));
+                                recorder.finish(0, false, Some(first_status), Some(&stop_reason));
+                                return Err(UNAVAILABLE.into());
+                            }
+                        }
+                    }
                 }
                 exchange_guard.set_attempt(1);
                 send_ctx.attempt = 1;
@@ -885,12 +1011,13 @@ impl ModelService {
                     headers: &retry_headers,
                     step: retry_decision.step.as_ref().or(decision.step.as_ref()),
                     prompt_refs: retry_decision.prompt_refs.as_ref().or(decision.prompt_refs.as_ref()),
+                    event_meta: retry_event_meta,
                     hook_changes: &retry_decision.hook_changes,
                     before_headers: None,
                     before_body: None,
                 });
                 record_chunked_request_pieces(&recorder, 1, &replay_bytes);
-                self.send_upstream(
+                let second = self.send_upstream(
                     head.method.clone(),
                     retry_uri,
                     retry_headers,
@@ -898,7 +1025,11 @@ impl ModelService {
                     whole(replay_bytes),
                     &mut send_ctx,
                 )
-                .await?
+                .await?;
+                if retry_decision.event_meta.is_some() {
+                    active_event_meta = retry_decision.event_meta.clone();
+                }
+                second
             } else {
                 first
             }
@@ -923,6 +1054,7 @@ impl ModelService {
                 attempt: 0,
                 binding: &binding,
                 log_id: &log_id,
+                event_meta: active_event_meta.as_ref(),
             };
             self.send_upstream(
                 head.method.clone(),
@@ -949,6 +1081,45 @@ impl ModelService {
         let (mut parts, incoming) = answer.into_parts();
         let status = parts.status.as_u16();
         parts.headers = headers::for_client(&parts.headers)?;
+
+        // Surface exhausted 429 rate-limit and 401 auth failures with opaque hook metadata.
+        if status == 429 {
+            let mut err_ev = json!({
+                "kind": "proxy_error",
+                "lane": "delivery",
+                "agentId": binding["agentId"],
+                "sessionId": binding["sessionId"],
+                "bindingId": permit.binding_id(),
+                "traceId": log_id,
+                "status": 429,
+                "errorKind": "rate_limit",
+                "retriesExhausted": true,
+                "retryCount": retry_count,
+                "ts": wall_ms(),
+            });
+            if let Some(ms) = parse_retry_after_ms(&parts.headers) {
+                err_ev["retryAfterMs"] = ms.into();
+            }
+            self.events.emit(merge_event_meta(err_ev, active_event_meta.as_ref()));
+        } else if status == 401 {
+            self.events.emit(merge_event_meta(
+                json!({
+                    "kind": "proxy_error",
+                    "lane": "delivery",
+                    "agentId": binding["agentId"],
+                    "sessionId": binding["sessionId"],
+                    "bindingId": permit.binding_id(),
+                    "traceId": log_id,
+                    "status": 401,
+                    "errorKind": "auth",
+                    "retriesExhausted": retry_count > 0,
+                    "retryCount": retry_count,
+                    "reason": if retry_count > 0 { "auth_failed_after_retry" } else { "auth_failed" },
+                    "ts": wall_ms(),
+                }),
+                active_event_meta.as_ref(),
+            ));
+        }
 
         // Stage 4: capture the raw model response head BEFORE any `proxy.response` hooks run.
         recorder.record_raw_response_head(retry_count, status, &parts.headers);
@@ -1070,6 +1241,7 @@ impl ModelService {
                 status,
                 attempt: retry_count,
                 trace_id: log_id,
+                event_meta: active_event_meta.clone(),
             };
             let (taken_exchange, taken_recorder) = exchange_guard.take();
             let inspected = InspectedBody::spawn(
@@ -1080,6 +1252,7 @@ impl ModelService {
                 exchange_stop,
                 exchange_slot,
                 self.hooks.clone(),
+                self.events.clone(),
                 ctx,
             );
             return Ok(Response::from_parts(parts, inspected.boxed_unsync()));
@@ -1098,6 +1271,10 @@ impl ModelService {
             permit,
             status,
             retry_count,
+            self.events.clone(),
+            binding,
+            log_id,
+            active_event_meta,
             taken_exchange,
             taken_recorder,
             exchange_stop,
@@ -1175,5 +1352,21 @@ mod tests {
         ] {
             assert!(target(&bad.parse().unwrap()).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn retry_after_and_event_meta_preserve_bounds_and_canonical_fields() {
+        let mut h = hyper::HeaderMap::new();
+        h.insert(header::RETRY_AFTER, HeaderValue::from_static("2.5"));
+        assert_eq!(parse_retry_after_ms(&h), Some(2500));
+        h.insert("retry-after-ms", HeaderValue::from_static("900000"));
+        assert_eq!(parse_retry_after_ms(&h), Some(600_000));
+
+        let mut meta = serde_json::Map::new();
+        meta.insert("kind".to_string(), json!("spoofed"));
+        meta.insert("loginRef".to_string(), json!("ref_42"));
+        let merged = merge_event_meta(json!({"kind": "proxy_error", "status": 429}), Some(&meta));
+        assert_eq!(merged["kind"], "proxy_error");
+        assert_eq!(merged["loginRef"], "ref_42");
     }
 }

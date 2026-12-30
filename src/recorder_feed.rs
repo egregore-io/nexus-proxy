@@ -1251,6 +1251,7 @@ pub struct RecordRequestHead<'a> {
     pub headers: &'a HeaderMap,
     pub step: Option<&'a Value>,
     pub prompt_refs: Option<&'a Value>,
+    pub event_meta: Option<&'a serde_json::Map<String, Value>>,
     pub hook_changes: &'a [HookChange],
     pub before_headers: Option<&'a [(String, String)]>,
     pub before_body: Option<&'a [u8]>,
@@ -1304,6 +1305,9 @@ impl RecorderExchange {
         if let Some(prompt_refs) = head.prompt_refs {
             obj["promptRefs"] = prompt_refs.clone();
         }
+        if let Some(event_meta) = head.event_meta {
+            obj["eventMeta"] = Value::Object(event_meta.clone());
+        }
         if !head.hook_changes.is_empty() {
             obj["hookChanges"] = Value::Array(head.hook_changes.iter().map(HookChange::to_json).collect());
         }
@@ -1352,6 +1356,9 @@ impl RecorderExchange {
         }
         if let Some(prompt_refs) = head.prompt_refs {
             obj["promptRefs"] = prompt_refs.clone();
+        }
+        if let Some(event_meta) = head.event_meta {
+            obj["eventMeta"] = Value::Object(event_meta.clone());
         }
         if !head.hook_changes.is_empty() {
             obj["hookChanges"] = Value::Array(head.hook_changes.iter().map(HookChange::to_json).collect());
