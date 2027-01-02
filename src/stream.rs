@@ -71,7 +71,7 @@ const BASELINE_SECRET_QUERY_PARAMS: [&str; 16] = [
 ];
 
 fn looks_like_secret_header(lower: &str) -> bool {
-    if lower == "idempotency-key" {
+    if lower == "idempotency-key" || lower.starts_with("x-ratelimit-") {
         return false;
     }
     if BASELINE_SECRET_HEADERS.contains(&lower) {

@@ -6,7 +6,7 @@
 #[cfg(unix)]
 mod hooks_e2e {
     use base64::Engine;
-    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD};
     use hmac::{Hmac, Mac};
     use serde_json::{Value, json};
     use sha2::{Digest, Sha256};
@@ -774,6 +774,356 @@ mod hooks_e2e {
         upstream_stream_hold.notify_waiters();
         upstream_task.abort();
 
+        let pid = child.id() as i32;
+        // SAFETY: sending SIGTERM to the child process we spawned.
+        unsafe {
+            libc::kill(pid, libc::SIGTERM);
+        }
+        let exit = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || child.wait().unwrap()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(exit.success(), "proxy exit status: {exit}");
+    }
+
+    #[tokio::test]
+    async fn after_success_side_read_refreshes_once_per_key_without_leaking_token() {
+        let temp = TempDir::new("side-read");
+        let (ca_path, tls_config) = generate_tls(&temp.0);
+        let acceptor = TlsAcceptor::from(tls_config);
+
+        let daemon_sock = temp.0.join("daemon.sock");
+        let daemon_endpoint = temp.0.join("daemon-ipc-endpoint.json");
+        write_private(
+            &daemon_endpoint,
+            json!({"version": 1, "path": daemon_sock, "token": "ipc-tok"})
+                .to_string()
+                .as_bytes(),
+        );
+        let daemon_listener = UnixListener::bind(&daemon_sock).unwrap();
+        let daemon_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = daemon_listener.accept().await {
+                tokio::spawn(async move {
+                    let Ok(len) = stream.read_u32().await else { return };
+                    let mut buf = vec![0u8; len as usize];
+                    if stream.read_exact(&mut buf).await.is_err() {
+                        return;
+                    }
+                    let req: Value = serde_json::from_slice(&buf).unwrap();
+                    let req_id = req["requestId"].as_str().unwrap().to_owned();
+                    let method = req["call"]["method"].as_str().unwrap_or("");
+                    let params = req["call"]["params"].clone();
+                    let reply = if method == "plugin.db.whoami" {
+                        json!({"version": 1, "requestId": req_id, "result": {"pluginId": "proxy", "prefix": "proxy_"}})
+                    } else if method == "plugin.proxy.evaluate_request" {
+                        let path = params["path"].as_str().unwrap_or("");
+                        if path == "/v1internal:retrieveSummary" {
+                            json!({
+                                "version": 1,
+                                "requestId": req_id,
+                                "result": {
+                                    "allow": true,
+                                    "supersedesSideRead": {"key": "grp_beta", "intervalMs": 60_000}
+                                }
+                            })
+                        } else if path == "/v1internal:genBeta" {
+                            json!({
+                                "version": 1,
+                                "requestId": req_id,
+                                "result": {
+                                    "allow": true,
+                                    "afterSuccessRead": {
+                                        "key": "grp_beta",
+                                        "method": "POST",
+                                        "path": "/v1internal:retrieveSummary",
+                                        "body": "{}",
+                                        "contentType": "application/json",
+                                        "intervalMs": 60_000,
+                                        "retryMs": 5_000,
+                                        "timeoutMs": 5_000,
+                                        "maxBytes": 65_536
+                                    }
+                                }
+                            })
+                        } else {
+                            json!({
+                                "version": 1,
+                                "requestId": req_id,
+                                "result": {
+                                    "allow": true,
+                                    "afterSuccessRead": {
+                                        "key": "grp_alpha",
+                                        "method": "POST",
+                                        "path": "/v1internal:retrieveSummary",
+                                        "body": "{}",
+                                        "contentType": "application/json",
+                                        "intervalMs": 60_000,
+                                        "retryMs": 5_000,
+                                        "timeoutMs": 5_000,
+                                        "maxBytes": 65_536
+                                    }
+                                }
+                            })
+                        }
+                    } else {
+                        json!({"version": 1, "requestId": req_id, "result": {"accepted": true}})
+                    };
+                    let bytes = reply.to_string().into_bytes();
+                    let _ = stream.write_u32(bytes.len() as u32).await;
+                    let _ = stream.write_all(&bytes).await;
+                });
+            }
+        });
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let side_read_auths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let side_read_auths_srv = Arc::clone(&side_read_auths);
+        let upstream_task = tokio::spawn(async move {
+            while let Ok((tcp, _)) = upstream_listener.accept().await {
+                let acc = acceptor.clone();
+                let auths = Arc::clone(&side_read_auths_srv);
+                tokio::spawn(async move {
+                    let Ok(tls) = acc.accept(tcp).await else { return };
+                    let mut reader = BufReader::new(tls);
+                    let (req_line, req_headers) = read_http_head(&mut reader).await;
+                    let content_len = req_headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+                        .and_then(|(_, v)| v.parse::<usize>().ok())
+                        .unwrap_or(0);
+                    let mut req_body = vec![0u8; content_len];
+                    if content_len > 0 && reader.read_exact(&mut req_body).await.is_err() {
+                        return;
+                    }
+                    let req_path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    let body = if req_path == "/v1internal:retrieveSummary" {
+                        if let Some((_, v)) = req_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
+                            auths.lock().await.push(v.clone());
+                        }
+                        r#"{"groups":[{"name":"Pool A","buckets":[{"window":"5h","remainingFraction":0.75}]}]}"#
+                    } else {
+                        r#"{"ok":true}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nX-RateLimit-Remaining-Tokens: 4200\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = reader.into_inner().write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let control_port = free_port();
+        let model_port = free_port();
+        let key = [0x42u8; 32];
+        let key_path = temp.0.join("control.key");
+        write_private(&key_path, &key);
+        let state_dir = temp.0.join("state");
+        fs::create_dir(&state_dir).unwrap();
+        fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let manifest = json!({
+            "pluginInterface": 1,
+            "id": "nexus-proxy",
+            "package": "@egregore/nexus-proxy",
+            "version": "0.0.0-test.1",
+            "controlEndpoint": {"transport": "http", "host": "127.0.0.1", "port": control_port},
+            "modelListener": {"scheme": "http", "host": "127.0.0.1", "port": model_port},
+            "capabilities": ["model.proxy", "health"],
+            "protocols": ["nebula.wire"],
+        });
+        let manifest_text = manifest.to_string();
+        let manifest_path = temp.0.join("manifest.json");
+        write_private(&manifest_path, manifest_text.as_bytes());
+        let manifest_digest = sha256_hex(manifest_text.as_bytes());
+        let grant_id = "22".repeat(16);
+        let config_path = temp.0.join("config.json");
+        write_private(
+            &config_path,
+            json!({
+                "pluginInterface": 1,
+                "grantId": grant_id,
+                "manifestDigest": manifest_digest,
+                "manifestPath": manifest_path,
+                "controlKeyPath": key_path,
+                "stateDirectory": state_dir,
+                "daemonEndpointPath": daemon_endpoint,
+                "upstreams": {
+                    "nebula.wire": {"origin": format!("https://127.0.0.1:{upstream_port}"), "basePath": ""},
+                },
+            })
+            .to_string()
+            .as_bytes(),
+        );
+
+        let mut child = Command::new(env!("CARGO_BIN_EXE_nexus-proxy"))
+            .args(["--config", config_path.to_str().unwrap()])
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("NODE_EXTRA_CA_CERTS", &ca_path)
+            .env("NEXUS_HOME", &temp.0)
+            .env("NEXUS_PLUGIN_DB_TOKEN", "test-plugin-token")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .expect("spawn proxy");
+        let child_stdout = child.stdout.take().unwrap();
+        let ready_line = tokio::time::timeout(
+            Duration::from_secs(5),
+            tokio::task::spawn_blocking(move || {
+                use std::io::BufRead;
+                let mut reader = std::io::BufReader::new(child_stdout);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                line
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let ready: Value = serde_json::from_str(&ready_line).unwrap();
+        let instance_id = ready["instanceId"].as_str().unwrap().to_owned();
+
+        let route_token = "33".repeat(32);
+        let binding_id = "44".repeat(16);
+        let native_digest = "55".repeat(32);
+        let lease = now_ms() + 50_000;
+        let _ = control_call(
+            control_port, &key, &grant_id, &manifest_digest, Some(&instance_id), "launch",
+            &json!({
+                "binding": {
+                    "bindingId": binding_id,
+                    "agentId": "a_side",
+                    "sessionId": "s_side",
+                    "runtimeId": "rt_side",
+                    "incarnation": 1,
+                    "launchGeneration": 1,
+                    "harness": "nebula",
+                },
+                "routeToken": route_token,
+                "routeSuffix": "nebula",
+                "upstream": {"origin": format!("https://127.0.0.1:{upstream_port}"), "basePath": ""},
+                "ownershipRevision": 1,
+                "leaseExpiresAtMs": lease,
+                "nativeInstanceDigest": null,
+            }),
+            1,
+        )
+        .await;
+        let _ = control_call(
+            control_port, &key, &grant_id, &manifest_digest, Some(&instance_id), "renew",
+            &json!({
+                "bindingId": binding_id,
+                "ownershipRevision": 1,
+                "nativeInstanceDigest": native_digest,
+                "leaseExpiresAtMs": lease,
+            }),
+            2,
+        )
+        .await;
+
+        // Open raw stream reader before traffic starts.
+        let mut reader_tcp = TcpStream::connect(("127.0.0.1", control_port)).await.unwrap();
+        let stream_pq = "/nexus/v1/stream?after=0";
+        let proof = sign_stream_proof(&key, stream_pq);
+        reader_tcp
+            .write_all(
+                format!(
+                    "GET {stream_pq} HTTP/1.1\r\nHost: 127.0.0.1:{control_port}\r\nX-Nexus-Stream-Proof: {proof}\r\nConnection: close\r\n\r\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut live_reader = BufReader::new(reader_tcp);
+        let (rs, _) = read_http_head(&mut live_reader).await;
+        assert_eq!(rs, "HTTP/1.1 200 OK");
+
+        // Confirm first request via witness.
+        let first_req = tokio::spawn({
+            let token = route_token.clone();
+            async move { send_model_post(model_port, &token, "/v1internal:genAlpha", b"{}").await }
+        });
+        let witness = control_call(
+            control_port, &key, &grant_id, &manifest_digest, Some(&instance_id), "witness.next",
+            &json!({"bindingId": binding_id, "afterWitnessId": null, "waitMs": 5000}),
+            3,
+        )
+        .await;
+        let witness_id = witness["witness"]["witnessId"].as_str().unwrap().to_owned();
+        let _ = control_call(
+            control_port, &key, &grant_id, &manifest_digest, Some(&instance_id), "witness.ack",
+            &json!({"bindingId": binding_id, "witnessId": witness_id, "ownershipRevision": 1}),
+            4,
+        )
+        .await;
+        let (st, _, _) = first_req.await.unwrap();
+        assert_eq!(st, "HTTP/1.1 200 OK");
+
+        // Wait until the single side-read for grp_alpha completes on RawStream.
+        let mut pending = String::new();
+        let mut saw_side_read_piece = false;
+        let mut saw_ratelimit_header = false;
+        let mut all_stream_text = String::new();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !saw_side_read_piece && tokio::time::Instant::now() < deadline {
+            let chunk = tokio::time::timeout(Duration::from_secs(2), read_chunked_piece(&mut live_reader))
+                .await
+                .unwrap()
+                .unwrap();
+            let text = String::from_utf8(chunk).unwrap();
+            all_stream_text.push_str(&text);
+            pending.push_str(&text);
+            while let Some(pos) = pending.find('\n') {
+                let line: String = pending.drain(..=pos).collect();
+                if let Ok(rec) = serde_json::from_str::<Value>(line.trim()) {
+                    if rec["kind"] == "response_head"
+                        && rec["headers"].as_array().is_some_and(|arr| {
+                            arr.iter().any(|pair| {
+                                pair[0].as_str().is_some_and(|k| k.eq_ignore_ascii_case("x-ratelimit-remaining-tokens"))
+                            })
+                        })
+                    {
+                        saw_ratelimit_header = true;
+                    }
+                    if rec["kind"] == "response_piece"
+                        && let Some(b64) = rec["data"].as_str()
+                        && let Ok(raw) = BASE64.decode(b64)
+                        && String::from_utf8_lossy(&raw).contains("Pool A")
+                    {
+                        saw_side_read_piece = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_side_read_piece, "expected side-read 200 body on RawStream");
+        assert!(saw_ratelimit_header, "expected x-ratelimit-remaining-tokens preserved on RawStream");
+        assert!(
+            !all_stream_text.contains("fake-host-login"),
+            "authorization token must never appear in RawStream"
+        );
+
+        // Second request on grp_alpha within intervalMs must NOT trigger another side-read.
+        let (st2, _, _) = send_model_post(model_port, &route_token, "/v1internal:genAlpha", b"{}").await;
+        assert_eq!(st2, "HTTP/1.1 200 OK");
+        // Client request carrying supersedesSideRead for grp_beta defers grp_beta's side-read.
+        let (st3, _, _) = send_model_post(model_port, &route_token, "/v1internal:retrieveSummary", b"{}").await;
+        assert_eq!(st3, "HTTP/1.1 200 OK");
+        let (st4, _, _) = send_model_post(model_port, &route_token, "/v1internal:genBeta", b"{}").await;
+        assert_eq!(st4, "HTTP/1.1 200 OK");
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let observed_auths = side_read_auths.lock().await.clone();
+        // Exactly 2 calls total: 1 side-read for grp_alpha + 1 direct client call for grp_beta.
+        assert_eq!(observed_auths, vec!["Bearer fake-host-login", "Bearer fake-host-login"]);
+
+        daemon_task.abort();
+        upstream_task.abort();
         let pid = child.id() as i32;
         // SAFETY: sending SIGTERM to the child process we spawned.
         unsafe {
