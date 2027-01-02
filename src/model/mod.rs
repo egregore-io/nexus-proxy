@@ -4,6 +4,7 @@
 
 mod headers;
 mod relay;
+mod side_read;
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -36,6 +37,7 @@ use crate::recorder_feed::{RecordRequestHead, RecorderExchange, RecorderFeed};
 use crate::refusal::*;
 use crate::stream::{ExchangeStream, RawStream, StartHead};
 use relay::{InspectedBody, Relayed, ResponseContext, Sent, merge_event_meta};
+use side_read::{SideReadCoordinator, extract_single_bearer};
 
 /// Providers close idle connections after a while; ours go first.
 const IDLE_CONNECTION: Duration = Duration::from_secs(20);
@@ -158,6 +160,7 @@ pub struct ModelService {
     hooks: Hooks,
     recorder: RecorderFeed,
     client: UpstreamClient,
+    side_reads: SideReadCoordinator,
 }
 
 /// Maximum bytes per `request_piece` emitted to `RawStream` and `RecorderFeed`
@@ -458,7 +461,19 @@ impl ModelService {
         roots: RootCertStore,
     ) -> Outcome<Arc<Self>> {
         let client = build_client(roots)?;
-        Ok(Arc::new(Self { state, events, stream, hooks, recorder, client }))
+        Ok(Arc::new(Self {
+            state,
+            events,
+            stream,
+            hooks,
+            recorder,
+            client,
+            side_reads: SideReadCoordinator::default(),
+        }))
+    }
+
+    pub fn close(&self) {
+        self.side_reads.close();
     }
 
     pub async fn handle(self: Arc<Self>, request: Request<Incoming>) -> Response<AnyBody> {
@@ -796,6 +811,12 @@ impl ModelService {
         let mut retry_count = 0u32;
         let mut inspect_response = decision.inspect_response;
         let mut active_event_meta = decision.event_meta.clone();
+        let mut active_after_success_read = decision.after_success_read.clone();
+        let mut active_supersedes_side_read = decision.supersedes_side_read.clone();
+        let mut active_upstream = attempt_upstream.clone();
+        let mut active_auth_for_side_read = active_after_success_read
+            .as_ref()
+            .and_then(|_| extract_single_bearer(&attempt_headers));
         let answer = if !decision.retry_on_statuses.is_empty() {
             // Buffer request body so a single hook-requested retry can replay exact post-hook bytes.
             let replay_bytes = collect_replay_bytes(body).await?;
@@ -949,6 +970,12 @@ impl ModelService {
                     header::HOST,
                     HeaderValue::from_str(retry_upstream.host()).map_err(|_| PROTOCOL_INVALID)?,
                 );
+                active_after_success_read = retry_decision.after_success_read.clone();
+                active_supersedes_side_read = retry_decision.supersedes_side_read.clone();
+                active_upstream = retry_upstream.clone();
+                active_auth_for_side_read = active_after_success_read
+                    .as_ref()
+                    .and_then(|_| extract_single_bearer(&retry_headers));
                 retry_count = 1;
                 if first_status == 401 {
                     self.events.emit(merge_event_meta(
@@ -1081,6 +1108,25 @@ impl ModelService {
         let (mut parts, incoming) = answer.into_parts();
         let status = parts.status.as_u16();
         parts.headers = headers::for_client(&parts.headers)?;
+
+        // Trigger or supersede provider-blind per-key side-reads on successful responses.
+        if status == 200
+            && let Some(sup) = active_supersedes_side_read
+        {
+            self.side_reads.record_superseded(permit.binding_id(), &sup);
+        } else if (200..300).contains(&status)
+            && let Some(spec) = active_after_success_read
+            && let Some(auth) = active_auth_for_side_read
+        {
+            self.side_reads.maybe_trigger(
+                self.client.clone(),
+                self.stream.clone(),
+                permit.binding_id().to_owned(),
+                active_upstream,
+                auth,
+                spec,
+            );
+        }
 
         // Surface exhausted 429 rate-limit and 401 auth failures with opaque hook metadata.
         if status == 429 {

@@ -95,6 +95,29 @@ impl HookChange {
     }
 }
 
+/// Optional generic side-read directive executed by the proxy only after a `2xx`
+/// upstream response when `key` is overdue (no idle background polling).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AfterSuccessRead {
+    pub key: String,
+    pub method: String,
+    pub path: String,
+    pub body: String,
+    pub content_type: Option<String>,
+    pub interval_ms: u64,
+    pub retry_ms: u64,
+    pub timeout_ms: u64,
+    pub max_bytes: usize,
+}
+
+/// Optional directive noting that a `200` client response supersedes any pending
+/// side-read for `key` and defers the next read by `interval_ms`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupersedesSideRead {
+    pub key: String,
+    pub interval_ms: u64,
+}
+
 /// Validated generic decision returned by Nexus's `proxy.request` hook chain.
 #[derive(Debug, Clone, Default)]
 pub struct HookDecision {
@@ -125,6 +148,8 @@ pub struct HookDecision {
     pub prompt_refs: Option<Value>,
     pub event_meta: Option<serde_json::Map<String, Value>>,
     pub retry_wait_ms: Option<u64>,
+    pub after_success_read: Option<AfterSuccessRead>,
+    pub supersedes_side_read: Option<SupersedesSideRead>,
     pub modified: bool,
 }
 
@@ -604,6 +629,9 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
         }
     };
 
+    let after_success_read = parse_after_success_read(map.get("afterSuccessRead"))?;
+    let supersedes_side_read = parse_supersedes_side_read(map.get("supersedesSideRead"))?;
+
     let modified = match map.get("modified") {
         None | Some(Value::Null) => {
             replace_body.is_some()
@@ -644,8 +672,106 @@ pub fn parse_decision(value: Value) -> Result<HookDecision, HookError> {
         prompt_refs,
         event_meta,
         retry_wait_ms,
+        after_success_read,
+        supersedes_side_read,
         modified,
     })
+}
+
+fn clean_side_read_key(raw: Option<&Value>) -> Result<String, HookError> {
+    let text = raw.and_then(Value::as_str).map(str::trim).ok_or(HookError::Malformed)?;
+    if text.is_empty() || text.len() > 128 || text.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err(HookError::Malformed);
+    }
+    Ok(text.to_owned())
+}
+
+fn parse_after_success_read(raw: Option<&Value>) -> Result<Option<AfterSuccessRead>, HookError> {
+    let Some(val) = raw else { return Ok(None) };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else { return Err(HookError::Malformed) };
+    let key = clean_side_read_key(obj.get("key"))?;
+    let method = match obj.get("method") {
+        None | Some(Value::Null) => "POST".to_owned(),
+        Some(Value::String(s)) if matches!(s.as_str(), "POST" | "GET") => s.clone(),
+        Some(_) => return Err(HookError::Malformed),
+    };
+    let path = obj.get("path").and_then(Value::as_str).ok_or(HookError::Malformed)?;
+    if !path.starts_with('/')
+        || path.len() > 256
+        || path.contains('\\')
+        || path.contains('?')
+        || path.contains('#')
+        || path.bytes().any(|b| b <= 0x20 || b == 0x7f)
+        || path.split('/').any(|seg| seg == "..")
+    {
+        return Err(HookError::Malformed);
+    }
+    let body = match obj.get("body") {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) if s.len() <= 4_096 => s.clone(),
+        Some(_) => return Err(HookError::Malformed),
+    };
+    let content_type = match obj.get("contentType") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(HookError::Malformed);
+            }
+            Some(trimmed.to_owned())
+        }
+        Some(_) => return Err(HookError::Malformed),
+    };
+    let bounded_u64 = |field: &str, default: u64, min: u64, max: u64| -> Result<u64, HookError> {
+        match obj.get(field) {
+            None | Some(Value::Null) => Ok(default),
+            Some(v) => {
+                let n = v.as_u64().ok_or(HookError::Malformed)?;
+                if n < min || n > max {
+                    return Err(HookError::Malformed);
+                }
+                Ok(n)
+            }
+        }
+    };
+    let interval_ms = bounded_u64("intervalMs", 600_000, 1_000, 3_600_000)?;
+    let retry_ms = bounded_u64("retryMs", 60_000, 1_000, 600_000)?;
+    let timeout_ms = bounded_u64("timeoutMs", 10_000, 500, 30_000)?;
+    let max_bytes = bounded_u64("maxBytes", 65_536, 1_024, 262_144)? as usize;
+    Ok(Some(AfterSuccessRead {
+        key,
+        method,
+        path: path.to_owned(),
+        body,
+        content_type,
+        interval_ms,
+        retry_ms,
+        timeout_ms,
+        max_bytes,
+    }))
+}
+
+fn parse_supersedes_side_read(raw: Option<&Value>) -> Result<Option<SupersedesSideRead>, HookError> {
+    let Some(val) = raw else { return Ok(None) };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(obj) = val.as_object() else { return Err(HookError::Malformed) };
+    let key = clean_side_read_key(obj.get("key"))?;
+    let interval_ms = match obj.get("intervalMs") {
+        None | Some(Value::Null) => 600_000,
+        Some(v) => {
+            let n = v.as_u64().ok_or(HookError::Malformed)?;
+            if !(1_000..=3_600_000).contains(&n) {
+                return Err(HookError::Malformed);
+            }
+            n
+        }
+    };
+    Ok(Some(SupersedesSideRead { key, interval_ms }))
 }
 
 fn parse_event_meta(raw: Option<&Value>) -> Result<Option<serde_json::Map<String, Value>>, HookError> {
@@ -1224,5 +1350,45 @@ mod tests {
             parse_decision(json!({"allow": true, "retryWaitMs": 600_001})).unwrap_err(),
             HookError::Malformed
         );
+    }
+
+    #[test]
+    fn parse_decision_validates_side_read_directives() {
+        let decision = parse_decision(json!({
+            "allow": true,
+            "afterSuccessRead": {
+                "key": "grp_alpha",
+                "method": "POST",
+                "path": "/v1internal:retrieveSummary",
+                "body": "{}",
+                "contentType": "application/json",
+                "intervalMs": 600_000,
+                "retryMs": 60_000,
+                "timeoutMs": 10_000,
+                "maxBytes": 65_536
+            },
+            "supersedesSideRead": {
+                "key": "grp_alpha",
+                "intervalMs": 600_000
+            }
+        }))
+        .unwrap();
+        let after = decision.after_success_read.expect("afterSuccessRead parsed");
+        assert_eq!(after.key, "grp_alpha");
+        assert_eq!(after.path, "/v1internal:retrieveSummary");
+        assert_eq!(after.interval_ms, 600_000);
+        let sup = decision.supersedes_side_read.expect("supersedesSideRead parsed");
+        assert_eq!(sup.key, "grp_alpha");
+
+        for bad in [
+            json!({"allow": true, "afterSuccessRead": {"key": "", "path": "/ok"}}),
+            json!({"allow": true, "afterSuccessRead": {"key": "k", "path": "no-slash"}}),
+            json!({"allow": true, "afterSuccessRead": {"key": "k", "path": "/../escape"}}),
+            json!({"allow": true, "afterSuccessRead": {"key": "k", "path": "/ok?q=1"}}),
+            json!({"allow": true, "afterSuccessRead": {"key": "k", "path": "/ok", "method": "DELETE"}}),
+            json!({"allow": true, "supersedesSideRead": {"key": "k", "intervalMs": 10}}),
+        ] {
+            assert_eq!(parse_decision(bad).unwrap_err(), HookError::Malformed);
+        }
     }
 }

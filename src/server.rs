@@ -378,7 +378,7 @@ pub async fn run(configuration: Configuration) -> Outcome<()> {
         }));
     } else {
         let model_listener = listen(configuration.model_port).await?;
-        spawn_model_listener(model_listener, model, stopping.clone(), running.clone());
+        spawn_model_listener(model_listener, Arc::clone(&model), stopping.clone(), running.clone());
         println!("{}", serde_json::json!({"pluginInterface": 1, "instanceId": instance_id, "status": "ready"}));
     }
 
@@ -389,6 +389,7 @@ pub async fn run(configuration: Configuration) -> Outcome<()> {
         () = wait_oneshot_ok(model_error_rx) => { model_bind_failed = true; },
     }
     // Ending the routes first ends every request that still runs.
+    model.close();
     state.close();
     raw_stream.close();
     stop.send_replace(true);
