@@ -233,41 +233,63 @@ impl SideReadCoordinator {
                 return;
             };
 
-            // Re-verify freshness and binding attachment before emitting onto RawStream.
-            let still_current = {
-                let mut inner = shared.lock().unwrap_or_else(|p| p.into_inner());
-                if inner.closed
-                    || inner.in_flight.get(&key).is_none_or(|e| e.generation != generation)
-                    || inner.last_key_by_binding.get(&binding_id).is_none_or(|k| k != &key)
-                {
-                    false
-                } else {
-                    inner.set_due(&key, Instant::now() + Duration::from_millis(spec.interval_ms));
-                    true
-                }
-            };
-            if !still_current {
-                return;
-            }
-
-            let exchange = stream.begin_exchange(random_id(), binding_id);
-            let empty_headers = HeaderMap::new();
-            exchange.emit_start(&StartHead {
-                method: method.as_str(),
-                path: &spec.path,
-                query: "",
-                headers: &empty_headers,
-                step: None,
-                hook_changes: &[],
-                before_headers: None,
-                before_body: None,
-            });
-            exchange.emit_response_head(200, &resp_headers);
-            exchange.emit_response_piece(&body_bytes);
-            exchange.finish(true, Some(200), None);
+            // Serialize freshness/cancellation verification with synchronous RawStream
+            // publication under the coordinator lock so `record_superseded` and `close`
+            // cannot win after validation while records are being emitted.
+            Self::publish_if_current(
+                &shared,
+                &stream,
+                &key,
+                generation,
+                &binding_id,
+                method.as_str(),
+                &spec.path,
+                spec.interval_ms,
+                &resp_headers,
+                &body_bytes,
+            );
         });
 
         inner.in_flight.insert(spec.key, InFlight { generation, abort: task.abort_handle() });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn publish_if_current(
+        shared: &Arc<Mutex<Inner>>,
+        stream: &RawStream,
+        key: &str,
+        generation: u64,
+        binding_id: &str,
+        method: &str,
+        path: &str,
+        interval_ms: u64,
+        resp_headers: &HeaderMap,
+        body_bytes: &[u8],
+    ) -> bool {
+        let mut inner = shared.lock().unwrap_or_else(|p| p.into_inner());
+        if inner.closed
+            || inner.in_flight.get(key).is_none_or(|e| e.generation != generation)
+            || inner.last_key_by_binding.get(binding_id).is_none_or(|k| k != key)
+        {
+            return false;
+        }
+        inner.set_due(key, Instant::now() + Duration::from_millis(interval_ms));
+        let exchange = stream.begin_exchange(random_id(), binding_id.to_owned());
+        let empty_headers = HeaderMap::new();
+        exchange.emit_start(&StartHead {
+            method,
+            path,
+            query: "",
+            headers: &empty_headers,
+            step: None,
+            hook_changes: &[],
+            before_headers: None,
+            before_body: None,
+        });
+        exchange.emit_response_head(200, resp_headers);
+        exchange.emit_response_piece(body_bytes);
+        exchange.finish(true, Some(200), None);
+        true
     }
 }
 
@@ -293,5 +315,64 @@ mod tests {
         let mut spaced = HeaderMap::new();
         spaced.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer bad token"));
         assert!(extract_single_bearer(&spaced).is_none());
+    }
+
+    #[tokio::test]
+    async fn publish_if_current_blocks_superseded_or_closed_reads() {
+        let coord = SideReadCoordinator::default();
+        let stream = RawStream::new();
+        let resp_headers = HeaderMap::new();
+
+        // Register a live generation for key "k1" on binding "b1".
+        let gen1 = {
+            let mut inner = coord.inner.lock().unwrap();
+            inner.set_binding_key("b1", "k1");
+            inner.next_generation = 1;
+            let dummy = tokio::spawn(async {});
+            inner.in_flight.insert("k1".into(), InFlight { generation: 1, abort: dummy.abort_handle() });
+            1u64
+        };
+
+        // Superseding "k1" prevents the delayed generation from publishing.
+        coord.record_superseded("b1", &SupersedesSideRead { key: "k1".into(), interval_ms: 60_000 });
+        assert!(!SideReadCoordinator::publish_if_current(
+            &coord.inner,
+            &stream,
+            "k1",
+            gen1,
+            "b1",
+            "POST",
+            "/v1internal:retrieveSummary",
+            60_000,
+            &resp_headers,
+            b"{}",
+        ));
+
+        // Closing the coordinator also prevents any in-flight generation from publishing.
+        let gen2 = {
+            let mut inner = coord.inner.lock().unwrap();
+            inner.set_binding_key("b1", "k2");
+            inner.next_generation = 2;
+            let dummy = tokio::spawn(async {});
+            inner.in_flight.insert("k2".into(), InFlight { generation: 2, abort: dummy.abort_handle() });
+            2u64
+        };
+        coord.close();
+        assert!(!SideReadCoordinator::publish_if_current(
+            &coord.inner,
+            &stream,
+            "k2",
+            gen2,
+            "b1",
+            "POST",
+            "/v1internal:retrieveSummary",
+            60_000,
+            &resp_headers,
+            b"{}",
+        ));
+
+        stream.close();
+        let raw = stream.reader(0, None).collect().await.unwrap().to_bytes();
+        assert!(raw.is_empty(), "cancelled side-reads must emit zero RawStream records");
     }
 }

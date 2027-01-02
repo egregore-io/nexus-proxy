@@ -70,8 +70,17 @@ const BASELINE_SECRET_QUERY_PARAMS: [&str; 16] = [
     "session-token",
 ];
 
+const ALLOWED_RATELIMIT_HEADERS: [&str; 6] = [
+    "x-ratelimit-limit-requests",
+    "x-ratelimit-remaining-requests",
+    "x-ratelimit-reset-requests",
+    "x-ratelimit-limit-tokens",
+    "x-ratelimit-remaining-tokens",
+    "x-ratelimit-reset-tokens",
+];
+
 fn looks_like_secret_header(lower: &str) -> bool {
-    if lower == "idempotency-key" || lower.starts_with("x-ratelimit-") {
+    if lower == "idempotency-key" || ALLOWED_RATELIMIT_HEADERS.contains(&lower) {
         return false;
     }
     if BASELINE_SECRET_HEADERS.contains(&lower) {
@@ -655,13 +664,19 @@ mod tests {
         map.insert(HeaderName::from_static("x-vendor-key"), HeaderValue::from_static("secret-vk"));
         map.insert(HeaderName::from_static("x-device-token"), HeaderValue::from_static("secret-dt"));
         map.insert(HeaderName::from_static("x-opaque-ticket"), HeaderValue::from_static("secret-op"));
+        map.insert(HeaderName::from_static("x-ratelimit-auth-token"), HeaderValue::from_static("secret-rl"));
+        map.insert(HeaderName::from_static("x-ratelimit-secret"), HeaderValue::from_static("secret-rl2"));
+        map.insert(HeaderName::from_static("x-ratelimit-remaining-tokens"), HeaderValue::from_static("4200"));
+        map.insert(HeaderName::from_static("x-ratelimit-remaining-requests"), HeaderValue::from_static("50"));
         map.insert(HeaderName::from_static("idempotency-key"), HeaderValue::from_static("idem-123"));
         map.insert(HeaderName::from_static("content-type"), HeaderValue::from_static("application/json"));
 
         let cleaned = stream.scrub_headers(&map);
-        assert_eq!(cleaned.len(), 2, "unexpected headers left: {cleaned:?}");
+        assert_eq!(cleaned.len(), 4, "unexpected headers left: {cleaned:?}");
         assert!(cleaned.iter().any(|(k, v)| k == "idempotency-key" && v == "idem-123"));
         assert!(cleaned.iter().any(|(k, v)| k == "content-type" && v == "application/json"));
+        assert!(cleaned.iter().any(|(k, v)| k == "x-ratelimit-remaining-tokens" && v == "4200"));
+        assert!(cleaned.iter().any(|(k, v)| k == "x-ratelimit-remaining-requests" && v == "50"));
 
         assert_eq!(stream.scrub_query("?key=secret-k&alt=sse"), "?alt=sse");
         assert_eq!(stream.scrub_query("?key=only-secret"), "");

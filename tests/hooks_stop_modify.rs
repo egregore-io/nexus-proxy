@@ -804,8 +804,11 @@ mod hooks_e2e {
                 .as_bytes(),
         );
         let daemon_listener = UnixListener::bind(&daemon_sock).unwrap();
+        let retry_eval_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_eval_count_srv = Arc::clone(&retry_eval_count);
         let daemon_task = tokio::spawn(async move {
             while let Ok((mut stream, _)) = daemon_listener.accept().await {
+                let retry_evals = Arc::clone(&retry_eval_count_srv);
                 tokio::spawn(async move {
                     let Ok(len) = stream.read_u32().await else { return };
                     let mut buf = vec![0u8; len as usize];
@@ -829,6 +832,66 @@ mod hooks_e2e {
                                     "supersedesSideRead": {"key": "grp_beta", "intervalMs": 60_000}
                                 }
                             })
+                        } else if path == "/v1internal:supersedeDelayed" {
+                            json!({
+                                "version": 1,
+                                "requestId": req_id,
+                                "result": {
+                                    "allow": true,
+                                    "supersedesSideRead": {"key": "grp_delayed", "intervalMs": 60_000}
+                                }
+                            })
+                        } else if path == "/v1internal:genDelayed" {
+                            json!({
+                                "version": 1,
+                                "requestId": req_id,
+                                "result": {
+                                    "allow": true,
+                                    "afterSuccessRead": {
+                                        "key": "grp_delayed",
+                                        "method": "POST",
+                                        "path": "/v1internal:retrieveDelayedSummary",
+                                        "body": "{}",
+                                        "contentType": "application/json",
+                                        "intervalMs": 60_000,
+                                        "retryMs": 5_000,
+                                        "timeoutMs": 5_000,
+                                        "maxBytes": 65_536
+                                    }
+                                }
+                            })
+                        } else if path == "/v1internal:genRetry" {
+                            let n = retry_evals.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            if n == 0 {
+                                json!({
+                                    "version": 1,
+                                    "requestId": req_id,
+                                    "result": {
+                                        "allow": true,
+                                        "retryOnStatuses": [429],
+                                        "afterSuccessRead": {
+                                            "key": "grp_retry",
+                                            "method": "POST",
+                                            "path": "/v1internal:retrieveRetrySummary",
+                                            "body": "{}",
+                                            "contentType": "application/json",
+                                            "intervalMs": 60_000,
+                                            "retryMs": 5_000,
+                                            "timeoutMs": 5_000,
+                                            "maxBytes": 65_536
+                                        }
+                                    }
+                                })
+                            } else {
+                                // Final retry decision omits afterSuccessRead; proxy must not retain prior directive.
+                                json!({
+                                    "version": 1,
+                                    "requestId": req_id,
+                                    "result": {
+                                        "allow": true
+                                    }
+                                })
+                            }
                         } else if path == "/v1internal:genBeta" {
                             json!({
                                 "version": 1,
@@ -882,10 +945,22 @@ mod hooks_e2e {
         let upstream_port = upstream_listener.local_addr().unwrap().port();
         let side_read_auths = Arc::new(Mutex::new(Vec::<String>::new()));
         let side_read_auths_srv = Arc::clone(&side_read_auths);
+        let retry_req_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_req_count_srv = Arc::clone(&retry_req_count);
+        let retry_side_read_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retry_side_read_hits_srv = Arc::clone(&retry_side_read_hits);
+        let delayed_started = Arc::new(tokio::sync::Notify::new());
+        let delayed_started_srv = Arc::clone(&delayed_started);
+        let delayed_release = Arc::new(tokio::sync::Notify::new());
+        let delayed_release_srv = Arc::clone(&delayed_release);
         let upstream_task = tokio::spawn(async move {
             while let Ok((tcp, _)) = upstream_listener.accept().await {
                 let acc = acceptor.clone();
                 let auths = Arc::clone(&side_read_auths_srv);
+                let retry_reqs = Arc::clone(&retry_req_count_srv);
+                let retry_hits = Arc::clone(&retry_side_read_hits_srv);
+                let d_started = Arc::clone(&delayed_started_srv);
+                let d_release = Arc::clone(&delayed_release_srv);
                 tokio::spawn(async move {
                     let Ok(tls) = acc.accept(tcp).await else { return };
                     let mut reader = BufReader::new(tls);
@@ -900,11 +975,30 @@ mod hooks_e2e {
                         return;
                     }
                     let req_path = req_line.split_whitespace().nth(1).unwrap_or("");
+                    if req_path == "/v1internal:genRetry"
+                        && retry_reqs.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
+                    {
+                        let body = r#"{"error":"rate_limited"}"#;
+                        let resp = format!(
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            body.len(),
+                            body
+                        );
+                        let _ = reader.into_inner().write_all(resp.as_bytes()).await;
+                        return;
+                    }
                     let body = if req_path == "/v1internal:retrieveSummary" {
                         if let Some((_, v)) = req_headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")) {
                             auths.lock().await.push(v.clone());
                         }
                         r#"{"groups":[{"name":"Pool A","buckets":[{"window":"5h","remainingFraction":0.75}]}]}"#
+                    } else if req_path == "/v1internal:retrieveRetrySummary" {
+                        retry_hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        r#"{"groups":[{"name":"Retry Pool","buckets":[{"window":"5h","remainingFraction":0.5}]}]}"#
+                    } else if req_path == "/v1internal:retrieveDelayedSummary" {
+                        d_started.notify_one();
+                        d_release.notified().await;
+                        r#"{"groups":[{"name":"Delayed Pool","buckets":[{"window":"5h","remainingFraction":0.1}]}]}"#
                     } else {
                         r#"{"ok":true}"#
                     };
@@ -1116,7 +1210,51 @@ mod hooks_e2e {
         assert_eq!(st3, "HTTP/1.1 200 OK");
         let (st4, _, _) = send_model_post(model_port, &route_token, "/v1internal:genBeta", b"{}").await;
         assert_eq!(st4, "HTTP/1.1 200 OK");
+
+        // Retry whose final decision omits afterSuccessRead must not retain the prior directive.
+        let (st_retry, _, _) = send_model_post(model_port, &route_token, "/v1internal:genRetry", b"{}").await;
+        assert_eq!(st_retry, "HTTP/1.1 200 OK");
+
+        // Delayed in-flight side-read superseded before completion must not publish to RawStream.
+        let (st_delayed, _, _) = send_model_post(model_port, &route_token, "/v1internal:genDelayed", b"{}").await;
+        assert_eq!(st_delayed, "HTTP/1.1 200 OK");
+        tokio::time::timeout(Duration::from_secs(2), delayed_started.notified())
+            .await
+            .expect("delayed side-read reached upstream");
+        let (st_sup, _, _) = send_model_post(model_port, &route_token, "/v1internal:supersedeDelayed", b"{}").await;
+        assert_eq!(st_sup, "HTTP/1.1 200 OK");
+        delayed_release.notify_one();
         tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // Drain any remaining stream chunks briefly and confirm Delayed Pool was never published.
+        let mut tail_stream = String::new();
+        while let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(100), read_chunked_piece(&mut live_reader)).await
+        {
+            let text = String::from_utf8(chunk).unwrap();
+            tail_stream.push_str(&text);
+            for line in text.lines() {
+                if let Ok(rec) = serde_json::from_str::<Value>(line.trim())
+                    && rec["kind"] == "response_piece"
+                    && let Some(b64) = rec["data"].as_str()
+                    && let Ok(raw) = BASE64.decode(b64)
+                {
+                    assert!(
+                        !String::from_utf8_lossy(&raw).contains("Delayed Pool"),
+                        "superseded delayed side-read must never publish to RawStream"
+                    );
+                }
+            }
+        }
+        assert!(
+            !tail_stream.contains("fake-host-login"),
+            "authorization token must never appear in RawStream"
+        );
+        assert_eq!(
+            retry_side_read_hits.load(std::sync::atomic::Ordering::SeqCst),
+            0,
+            "retry omitting afterSuccessRead must not retain prior directive"
+        );
 
         let observed_auths = side_read_auths.lock().await.clone();
         // Exactly 2 calls total: 1 side-read for grp_alpha + 1 direct client call for grp_beta.

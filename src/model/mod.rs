@@ -970,12 +970,8 @@ impl ModelService {
                     header::HOST,
                     HeaderValue::from_str(retry_upstream.host()).map_err(|_| PROTOCOL_INVALID)?,
                 );
-                if retry_decision.after_success_read.is_some() {
-                    active_after_success_read = retry_decision.after_success_read.clone();
-                }
-                if retry_decision.supersedes_side_read.is_some() {
-                    active_supersedes_side_read = retry_decision.supersedes_side_read.clone();
-                }
+                active_after_success_read = retry_decision.after_success_read.clone();
+                active_supersedes_side_read = retry_decision.supersedes_side_read.clone();
                 active_upstream = retry_upstream.clone();
                 active_auth_for_side_read = active_after_success_read
                     .as_ref()
