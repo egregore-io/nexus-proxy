@@ -237,8 +237,8 @@ impl SideReadCoordinator {
             let still_current = {
                 let mut inner = shared.lock().unwrap_or_else(|p| p.into_inner());
                 if inner.closed
-                    || !inner.in_flight.get(&key).is_some_and(|e| e.generation == generation)
-                    || !inner.last_key_by_binding.get(&binding_id).is_some_and(|k| k == &key)
+                    || inner.in_flight.get(&key).is_none_or(|e| e.generation != generation)
+                    || inner.last_key_by_binding.get(&binding_id).is_none_or(|k| k != &key)
                 {
                     false
                 } else {
